@@ -109,7 +109,7 @@ pub fn decompress_with_numa(
             }];
             let ranges =
                 gate::partition_balanced(&layout.per_chunk_reads, n, &usable, total_threads);
-            return run_sharded(&ranges, config, mode, force);
+            return run_sharded(&ranges, &layout, config, mode, force);
         }
     }
 
@@ -165,7 +165,7 @@ pub fn decompress_with_numa(
 
     match gate::decide(mode, topo.as_ref(), &inputs)? {
         Plan::InProcess => bz_lib::decompress(config),
-        Plan::Sharded { ranges } => run_sharded(&ranges, config, mode, force),
+        Plan::Sharded { ranges } => run_sharded(&ranges, &layout, config, mode, force),
     }
 }
 
@@ -173,10 +173,17 @@ pub fn decompress_with_numa(
 /// failure (`exit 3`) under `auto`, fall back to a correct in-process decode.
 fn run_sharded(
     ranges: &[WorkerRange],
+    layout: &bz_lib::compression::BzChunkLayout,
     config: &DecompressConfig,
     mode: NumaMode,
     force: bool,
 ) -> Result<()> {
+    // The whole-archive oracle the in-process decode gets from `total_written !=
+    // header.num_records`. A worker only ever checks its OWN range against the chunk
+    // table, which is derived from the headers it is validating — self-consistency, not
+    // an oracle. Run it BEFORE spawning: a plan that cannot be right should not cost a
+    // full sharded decode, and must never publish output.
+    numa_core::gate::ensure_ranges_cover_archive(ranges, &layout.per_chunk_reads, layout.num_records)?;
     let exe = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("cannot locate self for re-exec: {e}"))?;
 

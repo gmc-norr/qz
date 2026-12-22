@@ -117,8 +117,33 @@ fn main() {
     // was built on and `-march=native` would SIGILL — set QZ_TARGET_CPU to a
     // baseline such as `x86-64-v2` or `x86-64-v3`.
     println!("cargo:rerun-if-env-changed=QZ_TARGET_CPU");
+    println!("cargo:rerun-if-env-changed=RUSTFLAGS");
     let target_cpu = std::env::var("QZ_TARGET_CPU").unwrap_or_else(|_| "native".to_string());
     let march_flag = format!("-march={target_cpu}");
+
+    // QZ_TARGET_CPU governs ONLY the bundled C/C++ above. The Rust half is governed by
+    // `.cargo/config.toml`, which is committed and pins `-C target-cpu=native` — so setting
+    // QZ_TARGET_CPU alone yields a HALF-portable binary: portable C/C++, native Rust, which
+    // still dies with SIGILL on an older CPU. Cargo lets `RUSTFLAGS` override the config
+    // file, so the portable build is BOTH knobs. Warn rather than silently produce a binary
+    // that only looks portable.
+    if target_cpu != "native" {
+        let rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS")
+            .or_else(|_| std::env::var("RUSTFLAGS"))
+            .unwrap_or_default();
+        // NB: cargo puts the EFFECTIVE flags here, including `.cargo/config.toml`'s own
+        // `-C target-cpu=native` — so "does it mention target-cpu" is always true and
+        // useless. The real question is whether Rust is being built for the SAME target
+        // the C/C++ half was asked for.
+        if !rustflags.contains(&format!("target-cpu={target_cpu}")) {
+            println!(
+                "cargo:warning=QZ_TARGET_CPU={target_cpu} sets the C/C++ target only. \
+                 .cargo/config.toml still pins Rust to -C target-cpu=native, so this binary \
+                 is NOT portable. For a distribution build also set \
+                 RUSTFLAGS=\"-C target-cpu={target_cpu}\"."
+            );
+        }
+    }
 
     // Compile libbsc C++ library together with libsais in one build
     let libbsc = third_party.join("libbsc/libbsc");
@@ -128,10 +153,11 @@ fn main() {
         .files(&[
             // libsais (C source - dependency of libbsc)
             libbsc.join("bwt/libsais/libsais.c"),
-            // libbsc C++ sources
+            // libbsc C++ sources. NOTE: `bwt/bwt.cpp` is deliberately NOT here — it is
+            // compiled as a separate unit below so `LIBBSC_CUDA_SUPPORT` can be scoped
+            // to it alone (see `bwt_build`).
             libbsc.join("libbsc/libbsc.cpp"),
             libbsc.join("adler32/adler32.cpp"),
-            libbsc.join("bwt/bwt.cpp"),
             libbsc.join("coder/coder.cpp"),
             libbsc.join("coder/qlfc/qlfc.cpp"),
             libbsc.join("coder/qlfc/qlfc_model.cpp"),
@@ -156,6 +182,38 @@ fn main() {
     }
 
     bsc_build.compile("libbsc");
+
+    // ── bwt.cpp: compiled separately, ALWAYS with LIBBSC_CUDA_SUPPORT ───────────
+    //
+    // Keeping libbsc's GPU code paths compiled in even for the DEFAULT (non-`cuda`)
+    // build is what makes one portable binary able to pick up a GPU at runtime:
+    // `bwt.cpp` only ever calls the five `libcubwt_*` functions declared in the
+    // CUDA-header-free `libcubwt.cuh`, so it compiles with a plain C++ compiler and
+    // needs no CUDA toolkit. Those five symbols are then satisfied either by
+    //   * the real libcubwt (nvcc-compiled, `--features cuda` → statically linked), or
+    //   * the Rust interposition shims in `compression::gpu_plugin` (default build),
+    //     which dispatch to an optional `libqz_gpu.so` loaded with dlopen at runtime
+    //     and otherwise return `LIBCUBWT_GPU_NOT_SUPPORTED`, so libbsc's own
+    //     `bsc_bwt_decode` falls through to the CPU path exactly as it already does.
+    //
+    // The define is scoped to this ONE file on purpose: `st/st.cpp` would otherwise
+    // also require `bsc_st_encode_cuda` from `st.cu`, and qz never uses the ST
+    // blocksorter (it always passes LIBBSC_BLOCKSORTER_BWT).
+    let mut bwt_build = cc::Build::new();
+    bwt_build
+        .cpp(true)
+        .file(libbsc.join("bwt/bwt.cpp"))
+        .flag_if_supported("-O3")
+        .flag_if_supported(&march_flag)
+        .flag_if_supported("-std=c++11")
+        .flag_if_supported("-fopenmp")
+        .define("LIBBSC_OPENMP_SUPPORT", None)
+        .define("LIBSAIS_OPENMP", None)
+        .define("LIBBSC_CUDA_SUPPORT", None)
+        .include(&libbsc)
+        .include(libbsc.join("bwt/libsais"))
+        .warnings(false);
+    bwt_build.compile("libbsc_bwt");
 
     // Compile CUDA sources (libcubwt + st) with nvcc when cuda feature is enabled
     if cuda_enabled {

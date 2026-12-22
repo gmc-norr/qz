@@ -54,6 +54,80 @@ fn compress_cluster(tmp: &std::path::Path, reads: usize) -> std::path::PathBuf {
     arc
 }
 
+/// Synthesize a PAIRED FASTQ pair. The two mates carry DIFFERENT sequences and
+/// qualities, so a mate mix-up cannot pass the roundtrip oracle unnoticed.
+fn synth_pair(r1: &std::path::Path, r2: &std::path::Path, n: usize) {
+    use std::io::Write;
+    let mut a = std::io::BufWriter::new(std::fs::File::create(r1).unwrap());
+    let mut b = std::io::BufWriter::new(std::fs::File::create(r2).unwrap());
+    for i in 0..n {
+        writeln!(a, "@p{i}/1\nACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIII").unwrap();
+        writeln!(b, "@p{i}/2\nTGCATGCATGCATGCATGCA\n+\nJJJJJJJJJJJJJJJJJJJJ").unwrap();
+    }
+}
+
+/// Compress a PAIRED CLUSTER archive (`--cluster` with two `-i`, archive_type 5 —
+/// added by the decode-mesh convergence). Like type 3 it is not NUMA-shardable, so
+/// `--numa` must route it to in-process decode; unlike type 3 it is a two-output mode
+/// whose `-o` contract is TWO EXACT paths. Returns `(archive, r1, r2)` — the mate
+/// inputs come back because the fidelity oracle compares against the ORIGINAL input.
+fn compress_cluster_paired(
+    tmp: &std::path::Path,
+    reads: usize,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let r1 = tmp.join("clp_r1.fastq");
+    let r2 = tmp.join("clp_r2.fastq");
+    synth_pair(&r1, &r2, reads);
+    let arc = tmp.join("clp.qz");
+    assert!(
+        qz()
+            .args(["compress", "--cluster", "-i"]).arg(&r1).arg("-i").arg(&r2)
+            .arg("-o").arg(&arc).arg("-w").arg(tmp)
+            .env("QZ_NO_BANNER", "1").status().unwrap().success(),
+        "paired cluster compress must succeed"
+    );
+    assert_eq!(
+        std::fs::read(&arc).unwrap()[3],
+        5,
+        "paired cluster must be archive_type 5 (offset 3 of the v5 front header)"
+    );
+    (arc, r1, r2)
+}
+
+/// Decompress a TWO-EXACT-output archive (paired cluster) with the given `--numa` arg.
+fn decompress_numa_two_out(
+    tmp: &std::path::Path,
+    arc: &std::path::Path,
+    o1: &std::path::Path,
+    o2: &std::path::Path,
+    numa: &str,
+) -> std::process::Output {
+    qz()
+        .args(["decompress", "-i"]).arg(arc).arg("-o").arg(o1).arg("-o").arg(o2)
+        .arg("-w").arg(tmp).args(["--numa", numa, "-f"])
+        .env("QZ_NO_BANNER", "1").output().unwrap()
+}
+
+/// Assert both mates came back intact. Cluster DROPS RECORD ORDER by design, so the
+/// fidelity is `RecordMultiset` — NOT byte-identity, and NOT `qz verify`, which shares
+/// this decode path and can agree with its own bug.
+fn assert_paired_cluster_roundtrip(
+    context: &str,
+    r1: &std::path::Path,
+    r2: &std::path::Path,
+    o1: &std::path::Path,
+    o2: &std::path::Path,
+) {
+    for (mate, orig, got) in [("R1", r1, o1), ("R2", r2, o2)] {
+        roundtrip_oracle::assert_roundtrip(
+            &format!("{context} ({mate})"),
+            roundtrip_oracle::Fidelity::RecordMultiset,
+            &std::fs::read(orig).unwrap(),
+            &std::fs::read(got).unwrap(),
+        );
+    }
+}
+
 /// Decompress `arc` to `out` with the given `--numa` arg; returns the Output.
 fn decompress_numa(tmp: &std::path::Path, arc: &std::path::Path, out: &std::path::Path, numa: &str) -> std::process::Output {
     qz()
@@ -698,6 +772,151 @@ fn numa_fixed_cluster_no_internal_crash() {
             std::fs::read(&off).unwrap(),
             std::fs::read(&fixed).unwrap(),
             "in-process fallback decode must match --numa off"
+        );
+    }
+}
+
+/// `--numa auto` on a PAIRED cluster archive (archive_type 5, not shardable) must
+/// decode in-process and reconstruct both mates. Portable: `auto` always falls back
+/// gracefully whether or not the box has NUMA hardware.
+///
+/// Type 5 is a two-output mode, so this also exercises the `-o R1 -o R2` contract the
+/// driver's raw-`u8` rules depend on `shardable == false` to keep out of the sharded
+/// `-o`-as-prefix path.
+#[test]
+fn numa_auto_paired_cluster_decodes_in_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (arc, r1, r2) = compress_cluster_paired(tmp.path(), 3_000);
+    let (o1, o2) = (tmp.path().join("auto_r1.fastq"), tmp.path().join("auto_r2.fastq"));
+    let o = decompress_numa_two_out(tmp.path(), &arc, &o1, &o2, "auto");
+    assert!(
+        o.status.success(),
+        "--numa auto on a paired cluster archive must succeed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_paired_cluster_roundtrip("qz paired cluster, --numa auto", &r1, &r2, &o1, &o2);
+    assert!(no_part_leak(tmp.path()));
+}
+
+/// `--numa N` (Fixed) on a PAIRED cluster archive must decode in-process, NOT error.
+///
+/// `--cluster` is a first-class user mode, so an explicit `--numa 2` on one of its
+/// archives has to decode correctly. Without the `|| layout.archive_type == 5` arm in
+/// `numa/driver.rs`, a type-5 archive reaches `gate::decide`, which sees
+/// `shardable == false` and — under `Fixed` — bails
+/// "archive is not shardable (mixed-codec legacy paired path)". Both leaked strings are
+/// asserted against directly so the regression cannot hide behind a graceful fallback.
+///
+/// On a box with no usable NUMA topology, `Fixed` errors earlier with a clean NUMA-usage
+/// message (neither forbidden string), so this test is portable; on NUMA hardware it
+/// takes the in-process path and both mates must survive.
+#[test]
+fn numa_fixed_paired_cluster_decodes_in_process_not_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (arc, r1, r2) = compress_cluster_paired(tmp.path(), 3_000);
+    let (o1, o2) = (tmp.path().join("fixed_r1.fastq"), tmp.path().join("fixed_r2.fastq"));
+    let o = decompress_numa_two_out(tmp.path(), &arc, &o1, &o2, "2");
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !stderr.contains("not shardable"),
+        "--numa N on a paired cluster archive must not be refused as non-shardable: {stderr}"
+    );
+    assert!(
+        !stderr.contains("unknown archive_type"),
+        "--numa N must not leak the internal type error: {stderr}"
+    );
+    if is_numa_box() {
+        assert!(
+            o.status.success(),
+            "--numa 2 on a paired cluster archive must decode in-process here: {stderr}"
+        );
+    }
+    if o.status.success() {
+        assert_paired_cluster_roundtrip("qz paired cluster, --numa 2", &r1, &r2, &o1, &o2);
+        assert!(no_part_leak(tmp.path()));
+    }
+}
+
+/// The in-process decode rejects extra `-o` values loudly. The sharded path used to
+/// take `output[0]` as a prefix and silently DROP the rest, exiting 0 — so a pipeline
+/// doing `qz decompress -o R1.fq -o R2.fq && aligner R1.fq R2.fq` saw success, found
+/// no R1.fq/R2.fq (or a STALE pair from an earlier run) and aligned the wrong data.
+/// Both paths must refuse it, with or without sharding.
+#[test]
+fn forced_shard_rejects_extra_output_arguments_like_the_in_process_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (arc, label) in [
+        (compress_paired(tmp.path(), 30_000, 10_000), "paired"),
+        (compress_single(tmp.path(), 30_000, 10_000), "single"),
+    ] {
+        for (mode, hook) in [("off", false), ("auto", true)] {
+            let mut c = qz();
+            c.args(["decompress", "-i"])
+                .arg(&arc)
+                .arg("-o")
+                .arg(tmp.path().join("a"))
+                .arg("-o")
+                .arg(tmp.path().join("b"))
+                .arg("-w")
+                .arg(tmp.path())
+                .args(["--numa", mode, "-f"])
+                .env("QZ_NO_BANNER", "1");
+            if hook {
+                c.env("QZ_NUMA_FORCE_WORKERS", "2");
+            }
+            let out = c.output().unwrap();
+            assert!(
+                !out.status.success(),
+                "{label} --numa {mode}: two -o values must be refused, got exit 0"
+            );
+            let msg = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                msg.contains("single -o argument"),
+                "{label} --numa {mode}: error should explain the -o contract, got: {msg}"
+            );
+        }
+    }
+}
+
+/// Paired mode rejects `--no-quality` (`reject_unsupported`), but only
+/// `compress_paired_streaming` called that guard. The NUMA byte-range entry point
+/// (`compress_paired_streaming_from_readers`, reached via `compress_byte_range_paired`)
+/// skipped it, so `--no-quality --numa N` exited 0 and wrote an archive the decoder
+/// then refuses. Both routes must refuse the same options.
+#[test]
+fn forced_shard_paired_compress_rejects_no_quality_like_the_in_process_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r1 = tmp.path().join("nq_r1.fastq");
+    let r2 = tmp.path().join("nq_r2.fastq");
+    synth_fastq(&r1, 30_000);
+    synth_fastq(&r2, 30_000);
+    let cfg = write_config(tmp.path(), 10_000);
+    for (mode, hook) in [("off", false), ("auto", true)] {
+        let arc = tmp.path().join(format!("nq_{mode}.qz"));
+        let mut c = qz();
+        c.args(["compress", "-i"])
+            .arg(&r1)
+            .arg("-i")
+            .arg(&r2)
+            .arg("-o")
+            .arg(&arc)
+            .arg("-w")
+            .arg(tmp.path())
+            .arg("--config")
+            .arg(&cfg)
+            .args(["--no-quality", "--numa", mode])
+            .env("QZ_NO_BANNER", "1");
+        if hook {
+            c.env("QZ_NUMA_FORCE_WORKERS", "2");
+        }
+        let out = c.output().unwrap();
+        assert!(
+            !out.status.success(),
+            "--numa {mode}: paired --no-quality must be refused, got exit 0"
+        );
+        assert!(
+            !arc.exists(),
+            "--numa {mode}: a refused compress must leave no archive behind"
         );
     }
 }

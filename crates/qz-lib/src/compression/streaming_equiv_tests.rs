@@ -3,6 +3,46 @@
 //! Streaming A/B seam were removed). These tests pin the public `compress()` output
 //! to FNV-1a/64 goldens — the byte-identical legacy fingerprints captured before the
 //! deletion — and exercise the full decode roundtrip + clean-abort contract.
+//!
+//! Every fqz-quality golden here was regenerated when the fqz blob frame gained a
+//! per-sub-chunk uncompressed-byte count (`+8` bytes per sub-chunk): the decoder
+//! needs that figure to bound `fqz_decompress`'s internal allocation, because the
+//! previous `reads x 64 KiB` heuristic rejected valid long reads. The deltas are
+//! exactly `8 x sub-chunks`, which is what makes the regeneration checkable.
+//!
+//! They were regenerated a second time when the v5 front header gained a CRC32 in
+//! four of its reserved-zero body bytes (block frames and the footer were already
+//! CRC'd; the header was not, so one flipped bit there silently changed decode
+//! semantics). That change alters header CONTENT only — every archive length is
+//! unchanged, which is what makes THAT regeneration checkable.
+//!
+//! They were regenerated a third time when the v5 footer gained
+//! `final_terminator_len: [u8; 2]` (`FOOTER_MAGIC` `QZFOOTR1` -> `QZFOOTR2`), so qz
+//! stops appending a line terminator the input never had. The footer prefix widened
+//! 16 -> 18 and nothing else moved, so every archive here is exactly `+2` bytes —
+//! verified for all 23, and the regeneration script REFUSED any golden whose delta
+//! was not 2, so a real regression could not ride along in the bulk update.
+//!
+//! The five `m_ref_*` goldens pinned only a hash at the time and could not
+//! participate in that check: a moved hash is equally consistent with "+2 footer
+//! bytes" and "reference mode corrupted the archive". Their `+2` was established by
+//! measuring the archive lengths at the parent commit, and they now pin
+//! `(len, hash)` like the rest so the next format change is checkable without that
+//! detour.
+//!
+//! They were regenerated a FOURTH time when the v5 footer gained `fasta_wrap_width:
+//! u16` (`QZFOOTR2` -> `QZFOOTR3`), so qz stops reflowing wrapped FASTA onto one
+//! line. The footer prefix widened 18 -> 20 and nothing else moved, so every archive
+//! here is again exactly `+2` bytes. All 23 were checked and the update REFUSED any
+//! golden whose delta was not 2 — this time including the `m_ref_*` five, which is
+//! what pinning `(len, hash)` last time bought.
+//!
+//! They were regenerated a FIFTH time when the v5 footer gained `fasta_max_line: u32`
+//! (`QZFOOTR3` -> `QZFOOTR4`), which records the longest FASTA sequence line so `qz
+//! merge` can prove adopting another shard's wrap width is lossless. The footer prefix
+//! widened 20 -> 24 and nothing else moved, so every archive here is exactly `+4` bytes
+//! — the width of the new `u32`. All 23 were checked and the update REFUSED any golden
+//! whose delta was not 4, so a real regression could not ride along in the bulk update.
 use crate::cli::{CompressConfig, QualityCompressor, QualityMode, ReferenceOptions};
 use std::fs;
 use std::path::PathBuf;
@@ -115,14 +155,14 @@ fn gen_paired(n: usize, seq_len: usize, vary: bool) -> (Vec<u8>, Vec<u8>) {
 fn m_paired_default_bsc_quality() {
     // 5K pairs < 100K ⇒ Auto resolves to BSC quality for both mates.
     let (r1, r2) = gen_paired(5_000, 80, false);
-    assert_golden_paired(&r1, &r2, (9085, 0xe6d5d2f09da2c061), |c| { c.advanced.chunk_records = 2_000; });
+    assert_golden_paired(&r1, &r2, (9093, 0x7449df36a55243d8), |c| { c.advanced.chunk_records = 2_000; });
 }
 
 #[test]
 fn m_paired_fqz_quality() {
     // Explicit fqzcomp quality (codec 6), multi-chunk.
     let (r1, r2) = gen_paired(8_000, 60, false);
-    assert_golden_paired(&r1, &r2, (59630, 0xb996fc030a0c0860), |c| {
+    assert_golden_paired(&r1, &r2, (59702, 0xf1a9d58f938386a3), |c| {
         c.advanced.chunk_records = 2_000;
         c.advanced.quality_compressor = QualityCompressor::Fqzcomp;
     });
@@ -131,7 +171,7 @@ fn m_paired_fqz_quality() {
 #[test]
 fn m_paired_variable_length() {
     let (r1, r2) = gen_paired(6_000, 50, true);
-    assert_golden_paired(&r1, &r2, (20092, 0x6299e84a3c35be4a), |c| { c.advanced.chunk_records = 1_500; });
+    assert_golden_paired(&r1, &r2, (20100, 0xbdfec62c4c9e7213), |c| { c.advanced.chunk_records = 1_500; });
 }
 
 // NOTE: paired REJECTS `header_compressor=Bsc` (see `paired_integration.rs::
@@ -142,7 +182,7 @@ fn m_paired_variable_length() {
 fn m_paired_single_chunk() {
     // One chunk (chunk_records ≥ n) — exercises the first-chunk-only path.
     let (r1, r2) = gen_paired(3_000, 100, false);
-    assert_golden_paired(&r1, &r2, (3871, 0x0a8b121266738d10), |c| { c.advanced.chunk_records = 5_000; });
+    assert_golden_paired(&r1, &r2, (3879, 0xe574a08e712436db), |c| { c.advanced.chunk_records = 5_000; });
 }
 
 /// `gen_paired` makes R2 ids differ from R1 by ONE byte (the mate flag), so the R2-header
@@ -173,7 +213,7 @@ fn gen_paired_independent_r2(n: usize, seq_len: usize) -> (Vec<u8>, Vec<u8>) {
 fn m_paired_independent_columnar_r2_header() {
     // Forces the R2-header INDEPENDENT-COLUMNAR branch (the other goldens force delta).
     let (r1, r2) = gen_paired_independent_r2(5_000, 80);
-    assert_golden_paired(&r1, &r2, (11085, 0x7720c12bdb40975c), |c| { c.advanced.chunk_records = 2_000; });
+    assert_golden_paired(&r1, &r2, (11093, 0xafc1a2e505b0de5d), |c| { c.advanced.chunk_records = 2_000; });
 }
 
 /// Synthetic FASTQ generator. `vary` makes per-record lengths differ (variable-length
@@ -196,13 +236,13 @@ fn gen_fastq(n: usize, seq_len: usize, vary: bool) -> Vec<u8> {
 fn m_default_fqz() {
     // ≥100K → Auto resolves quality to fqzcomp.
     let d = gen_fastq(120_000, 100, false);
-    assert_golden(&d, (20108, 0x9ad924a214f6fc7e), |_| {});
+    assert_golden(&d, (20124, 0x544cf96bc832d590), |_| {});
 }
 
 #[test]
 fn m_default_fqz_multichunk() {
     let d = gen_fastq(120_000, 100, false);
-    assert_golden(&d, (21603, 0xe3bec47cc9625a89), |c| {
+    assert_golden(&d, (21611, 0x934cdbbd4748ae8c), |c| {
         c.advanced.chunk_records = 40_000;
     });
 }
@@ -210,7 +250,7 @@ fn m_default_fqz_multichunk() {
 #[test]
 fn m_bsc_quality() {
     let d = gen_fastq(5_000, 80, false);
-    assert_golden(&d, (2037, 0x1dad278642ae71f3), |c| {
+    assert_golden(&d, (2045, 0x84cf8e1916cb754f), |c| {
         c.advanced.quality_compressor = QualityCompressor::Bsc;
     });
 }
@@ -218,7 +258,7 @@ fn m_bsc_quality() {
 #[test]
 fn m_variable_length() {
     let d = gen_fastq(8_000, 60, true);
-    assert_golden(&d, (9926, 0x7bd08f703498a47b), |c| {
+    assert_golden(&d, (9934, 0xb5a6ec5ffc2dee64), |c| {
         c.advanced.chunk_records = 2_000;
     });
 }
@@ -226,7 +266,7 @@ fn m_variable_length() {
 #[test]
 fn m_bsc_headers() {
     let d = gen_fastq(8_000, 80, false);
-    assert_golden(&d, (8768, 0x6843b72832df61ea), |c| {
+    assert_golden(&d, (8776, 0xedf9aa0e4de73c0f), |c| {
         c.advanced.header_compressor = crate::cli::HeaderCompressor::Bsc;
         c.advanced.chunk_records = 2_000;
     });
@@ -234,8 +274,22 @@ fn m_bsc_headers() {
 
 #[test]
 fn m_no_quality() {
+    // Golden regenerated 2026-09-03: a quality-less archive now sets FLAG_FASTA, so it
+    // decodes to valid FASTA instead of a 4-line FASTQ record with an empty quality
+    // line. Only the flags byte and the header CRC moved — the archive LENGTH is
+    // unchanged at 3698, and byte 9 goes 0x02 -> 0x06 (CONST_LENGTHS | FASTA).
+    //
+    // Golden regenerated again 2026-09-06: `--no-quality` now also sets the new
+    // FLAG_HEADERS_ARE_FASTQ, so decode knows to swap the stored '@' for '>' instead of
+    // doing so unconditionally. Again only the flags byte and header CRC moved — the
+    // LENGTH is unchanged at 3702, and the flags byte goes 0x06 -> 0x26
+    // (CONST_LENGTHS | FASTA | HEADERS_ARE_FASTQ).
+    //
+    // The literal below reads 3706, not 3702: a later commit on this same branch widened
+    // the v5 footer by 4 bytes (`fasta_max_line: u32`, `QZFOOTR3` -> `QZFOOTR4`), which
+    // moved every archive's length regardless of either flag change recorded above.
     let d = gen_fastq(8_000, 80, false);
-    assert_golden(&d, (3698, 0x32b88cd5702c2e7c), |c| {
+    assert_golden(&d, (3706, 0x1a3eadf9df0f3f2a), |c| {
         c.no_quality = true;
         c.advanced.chunk_records = 2_000;
     });
@@ -249,7 +303,7 @@ fn m_fasta() {
         s.extend(std::iter::repeat_n(b'A', 50));
         s.push(b'\n');
     }
-    assert_golden(&s, (1182, 0x60d979b056d42c9a), |c| {
+    assert_golden(&s, (1190, 0x726c08d177e94aaa), |c| {
         c.fasta = true;
         c.advanced.chunk_records = 1_500;
     });
@@ -258,7 +312,7 @@ fn m_fasta() {
 #[test]
 fn m_const_length() {
     let d = gen_fastq(8_000, 100, false); // constant lengths
-    assert_golden(&d, (6486, 0x4dbd03dbc4588ef9), |c| {
+    assert_golden(&d, (6494, 0xcf9fe502c81fcd5f), |c| {
         c.advanced.chunk_records = 2_000;
     });
 }
@@ -266,7 +320,7 @@ fn m_const_length() {
 #[test]
 fn m_rc_canon() {
     let d = gen_fastq(8_000, 80, false);
-    assert_golden(&d, (6634, 0xf86115962a860761), |c| {
+    assert_golden(&d, (6642, 0xcc9b1b418f15ddc2), |c| {
         c.advanced.rc_canon = true;
         c.advanced.sequence_hints = false; // rc_canon + hints is rejected by config guard
         c.advanced.chunk_records = 2_000;
@@ -276,7 +330,7 @@ fn m_rc_canon() {
 #[test]
 fn m_sequence_hints() {
     let d = gen_fastq(8_000, 80, false);
-    assert_golden(&d, (6366, 0xd2ca964d360f23af), |c| {
+    assert_golden(&d, (6374, 0xc4eb7eda65ef7e2d), |c| {
         c.advanced.sequence_hints = true;
         c.advanced.chunk_records = 2_000;
     });
@@ -284,10 +338,79 @@ fn m_sequence_hints() {
 
 #[test]
 fn m_quality_binning() {
+    // Regenerated when the duplicate Illumina binning table was deleted: scores are
+    // now binned ONCE, so the stored values are the true Illumina 8-level ones
+    // (previously every score was pushed a bin or two lower, which happened to
+    // compress marginally smaller). See `mod.rs`'s `quality_binning_tests`.
     let d = gen_fastq(8_000, 80, false);
-    assert_golden(&d, (1599, 0x6dec5b237b0c6765), |c| {
+    assert_golden(&d, (1629, 0xe9be3d4952e31616), |c| {
         c.quality_mode = QualityMode::IlluminaBin;
     });
+}
+
+/// End-to-end guard for `-q illumina-bin`: compress then decompress through the
+/// public entry points and assert the DECODED quality bytes are exactly the
+/// Illumina 8-level representative values. A fingerprint golden alone cannot catch
+/// a binning-table bug (it only says "the bytes changed"), and the encoder and the
+/// decoder each apply the table, so only a decoded-value assertion pins both ends.
+#[test]
+fn illumina_bin_decodes_to_illumina_8_level_values() {
+    use std::io::Write;
+    // One record covering Phred 0..=41 so every Illumina bin boundary is exercised.
+    let quals: Vec<u8> = (0u8..=41).map(|p| 33 + p).collect();
+    let seq = vec![b'A'; quals.len()];
+    let mut fastq = Vec::new();
+    writeln!(fastq, "@r0").unwrap();
+    fastq.extend_from_slice(&seq);
+    fastq.extend_from_slice(b"\n+\n");
+    fastq.extend_from_slice(&quals);
+    fastq.push(b'\n');
+
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("in.fastq");
+    fs::write(&input, &fastq).unwrap();
+    let archive = dir.path().join("out.qz");
+    let cfg = CompressConfig {
+        input: vec![input],
+        output: archive.clone(),
+        working_dir: dir.path().to_path_buf(),
+        threads: 1,
+        quality_mode: QualityMode::IlluminaBin,
+        ..CompressConfig::default()
+    };
+    crate::compression::compress(&cfg).unwrap();
+
+    let restored = dir.path().join("out.fastq");
+    crate::compression::decompress(&crate::cli::DecompressConfig {
+        input: archive,
+        output: vec![restored.clone()],
+        working_dir: dir.path().to_path_buf(),
+        num_threads: 1,
+        gzipped: false,
+        gzip_level: 0,
+        force: true,
+    })
+    .unwrap();
+
+    let got = fs::read(&restored).unwrap();
+    let qual_line = got.split(|&b| b == b'\n').nth(3).expect("quality line");
+    let expected: Vec<u8> = (0u8..=41)
+        .map(|phred| {
+            33 + match phred {
+                0..=9 => 6,
+                10..=19 => 15,
+                20..=24 => 22,
+                25..=29 => 27,
+                30..=34 => 33,
+                35..=39 => 37,
+                _ => 40,
+            }
+        })
+        .collect();
+    assert_eq!(
+        qual_line, &expected[..],
+        "illumina-bin decoded to the wrong representative values"
+    );
 }
 
 /// Original small multi-chunk case (BSC quality, columnar headers) — kept as a
@@ -300,9 +423,179 @@ fn m_default_multichunk_small() {
 @SRR1.2 b\nTGCATGCATGCATGCA\n+\nHHHHHHHHHHHHHHHH\n\
 @SRR1.3 c\nAAAACCCCGGGGTTTT\n+\nBBBBBBBBBBBBBBBB\n\
 @SRR1.4 d\nGGGGTTTTAAAACCCC\n+\n????????????????\n";
-    assert_golden(SMALL.as_bytes(), (738, 0x43d94296e148281c), |c| {
+    assert_golden(SMALL.as_bytes(), (746, 0xc90fe43eaa75448c), |c| {
         c.advanced.chunk_records = 2;
     });
+}
+
+/// A valid FASTQ containing an empty (zero-length) read must compress and round-trip.
+///
+/// `resolve_quality_compressor` picked fqzcomp purely from the RECORD COUNT, and
+/// htscodecs' fqz encoder rejects any record with len <= 0, so a single empty read in
+/// an otherwise ordinary file failed the whole compress after the codec was already
+/// committed. The only escape was an undocumented `--config '{"quality_compressor":1}'`.
+/// The codec choice must consider whether the data can actually be encoded.
+#[test]
+fn empty_read_falls_back_to_a_codec_that_can_encode_it() {
+    let mut data = Vec::new();
+    for i in 0..120_000 {
+        if i == 50_000 {
+            // A zero-length read: header, empty seq, '+', empty qual. The reader
+            // accepts it and it is legal FASTQ.
+            data.extend_from_slice(b"@empty\n\n+\n\n");
+        } else {
+            data.extend_from_slice(format!("@r{i}\n").as_bytes());
+            data.extend(std::iter::repeat_n(b"ACGT"[i % 4], 60));
+            data.extend_from_slice(b"\n+\n");
+            data.extend(std::iter::repeat_n(b'!' + (i % 40) as u8, 60));
+            data.push(b'\n');
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("in.fastq");
+    fs::write(&input, &data).unwrap();
+    let archive = dir.path().join("out.qz");
+    let cfg = CompressConfig {
+        input: vec![input],
+        output: archive.clone(),
+        working_dir: dir.path().to_path_buf(),
+        threads: 1,
+        ..CompressConfig::default()
+    };
+    crate::compression::compress(&cfg)
+        .expect("a FASTQ with an empty read must compress under the default (Auto) codec");
+
+    let restored = dir.path().join("out.fastq");
+    crate::compression::decompress(&crate::cli::DecompressConfig {
+        input: archive,
+        output: vec![restored.clone()],
+        working_dir: dir.path().to_path_buf(),
+        num_threads: 1,
+        gzipped: false,
+        gzip_level: 0,
+        force: true,
+    })
+    .unwrap();
+    assert_eq!(fs::read(&restored).unwrap(), data, "must round-trip byte-identically");
+}
+
+/// An archive from a NEWER format version must say so.
+///
+/// The dispatcher lumped "version != 5" into one message about v4/legacy archives,
+/// so a v6 file produced by a future build was reported as an obsolete one and the
+/// suggested remedy ("recompress with current qz") was exactly backwards.
+#[test]
+fn newer_archive_version_is_reported_as_newer_not_legacy() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("in.fastq");
+    fs::write(&input, gen_fastq(500, 40, true)).unwrap();
+    let archive = dir.path().join("out.qz");
+    let cfg = CompressConfig {
+        input: vec![input],
+        output: archive.clone(),
+        working_dir: dir.path().to_path_buf(),
+        threads: 1,
+        ..CompressConfig::default()
+    };
+    crate::compression::compress(&cfg).unwrap();
+
+    let mut bytes = fs::read(&archive).unwrap();
+    bytes[2] = 6; // a version this build does not know
+    fs::write(&archive, &bytes).unwrap();
+
+    let dcfg = crate::cli::DecompressConfig {
+        input: archive.clone(),
+        output: vec![dir.path().join("out.fastq")],
+        working_dir: dir.path().to_path_buf(),
+        num_threads: 1,
+        gzipped: false,
+        gzip_level: 0,
+        force: true,
+    };
+    let err = crate::compression::decompress(&dcfg)
+        .expect_err("an unknown archive version must be rejected")
+        .to_string();
+    assert!(
+        err.contains('6') && (err.contains("newer") || err.contains("not supported")),
+        "expected a message naming version 6, got: {err}"
+    );
+    assert!(
+        !err.contains("v4/legacy"),
+        "a newer-version archive must not be reported as a legacy one, got: {err}"
+    );
+}
+
+/// `verify` must refuse a single-end archive whose front header was modified.
+///
+/// The top-level dispatcher routed on the raw `archive_type` byte without ever
+/// parsing the header, so each per-mode verifier was free to skip that check —
+/// and they did. Validating the header once, before routing, gives every mode the
+/// same guarantee.
+#[test]
+fn verify_rejects_a_tampered_single_end_front_header() {
+    for (byte, mask, what) in [
+        (9usize, 0x04u8, "flags/FLAG_FASTA"),
+        (8, 0x02, "encoding_type"),
+        (10, 0x01, "quality_binning_code"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let input = dir.path().join("in.fastq");
+        fs::write(&input, gen_fastq(2_000, 60, true)).unwrap();
+        let archive = dir.path().join("out.qz");
+        let cfg = CompressConfig {
+            input: vec![input],
+            output: archive.clone(),
+            working_dir: dir.path().to_path_buf(),
+            threads: 1,
+            ..CompressConfig::default()
+        };
+        crate::compression::compress(&cfg).unwrap();
+
+        let mut bytes = fs::read(&archive).unwrap();
+        bytes[byte] ^= mask;
+        fs::write(&archive, &bytes).unwrap();
+
+        for fast in [false, true] {
+            let vcfg = crate::cli::VerifyConfig {
+                input: archive.clone(),
+                working_dir: dir.path().to_path_buf(),
+                num_threads: 1,
+                fast,
+            };
+            assert!(
+                crate::compression::verify(&vcfg).is_err(),
+                "verify(fast={fast}) accepted an archive with a flipped {what} byte"
+            );
+        }
+    }
+}
+
+/// The guard above must not have been bought by rejecting everything.
+#[test]
+fn verify_accepts_an_intact_single_end_archive() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("in.fastq");
+    fs::write(&input, gen_fastq(2_000, 60, true)).unwrap();
+    let archive = dir.path().join("out.qz");
+    let cfg = CompressConfig {
+        input: vec![input],
+        output: archive.clone(),
+        working_dir: dir.path().to_path_buf(),
+        threads: 1,
+        ..CompressConfig::default()
+    };
+    crate::compression::compress(&cfg).unwrap();
+    for fast in [false, true] {
+        let vcfg = crate::cli::VerifyConfig {
+            input: archive.clone(),
+            working_dir: dir.path().to_path_buf(),
+            num_threads: 1,
+            fast,
+        };
+        crate::compression::verify(&vcfg)
+            .unwrap_or_else(|e| panic!("verify(fast={fast}) rejected an intact archive: {e}"));
+    }
 }
 
 /// A Streaming archive must decode (roundtrip) to the original FASTQ content.
@@ -352,14 +645,57 @@ fn streaming_roundtrip_decodes() {
     }
 }
 
-/// Cleanup contract: a producer error mid-stream (here a const-length mismatch in
-/// chunk 1, AFTER the front header is written to the temp) must return Err, leave NO
-/// archive at the final path, and leave NO sibling `.tmp` behind (the drop guard
-/// fired). Cheap deterministic trigger — no 128 MB oversize record needed.
+/// Cleanup contract: a producer error mid-stream (AFTER the front header is written to
+/// the temp) must return Err, leave NO archive at the final path, and leave NO sibling
+/// `.tmp` behind (the drop guard fired). Cheap deterministic trigger — no 128 MB
+/// oversize record needed.
+///
+/// The trigger used to be a const-length mismatch, which is no longer an error: it is
+/// now recovered by restarting with framing disabled. A malformed record (quality
+/// shorter than sequence) is the replacement — genuinely unrecoverable, and still
+/// raised by the producer in chunk 1 rather than up-front.
 #[test]
 fn streaming_aborts_clean_on_producer_error() {
-    // chunk 0 (2 records, len 10) sets const_seq_len=10; r3 (len 11) trips
-    // validate_const_one in the producer.
+    // chunk 0 is 2 well-formed records; r3 (chunk 1) has 10 bases but 4 quality
+    // characters, which the producer rejects mid-stream.
+    let data = "\
+@r1\nACGTACGTAC\n+\nIIIIIIIIII\n\
+@r2\nACGTACGTAC\n+\nIIIIIIIIII\n\
+@r3\nACGTACGTAC\n+\nIIII\n";
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("in.fastq");
+    fs::write(&input, data).unwrap();
+    let out = dir.path().join("out.qz");
+    let mut cfg = CompressConfig {
+        input: vec![input],
+        output: out.clone(),
+        working_dir: dir.path().to_path_buf(),
+        threads: 1,
+        ..CompressConfig::default()
+    };
+    cfg.advanced.chunk_records = 2;
+
+    let r = crate::compression::compress(&cfg);
+    assert!(r.is_err(), "a malformed record must error");
+    assert!(!out.exists(), "no partial archive may remain at the final path");
+    let leftover: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "the sibling temp must be cleaned up, found {leftover:?}"
+    );
+}
+
+/// The retry's cleanup contract. A const-length violation now restarts the whole
+/// compression with framing disabled, so there are TWO temp files over the job's life
+/// and the discarded first one must not survive. A leaked `.tmp` here would be a
+/// silent per-run disk leak on exactly the inputs the recovery exists for.
+#[test]
+fn the_const_length_retry_leaves_no_temp_from_the_discarded_attempt() {
+    // chunk 0 (2 records, len 10) commits const_seq_len=10; r3 (len 11) violates it.
     let data = "\
 @r1\nACGTACGTAC\n+\nIIIIIIIIII\n\
 @r2\nACGTACGTAC\n+\nIIIIIIIIII\n\
@@ -377,9 +713,8 @@ fn streaming_aborts_clean_on_producer_error() {
     };
     cfg.advanced.chunk_records = 2;
 
-    let r = crate::compression::compress(&cfg);
-    assert!(r.is_err(), "const-length mismatch must error");
-    assert!(!out.exists(), "no partial archive may remain at the final path");
+    crate::compression::compress(&cfg).expect("the const-length violation must be recovered");
+    assert!(out.exists(), "the retry must publish an archive");
     let leftover: Vec<_> = fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
@@ -387,7 +722,7 @@ fn streaming_aborts_clean_on_producer_error() {
         .collect();
     assert!(
         leftover.is_empty(),
-        "the sibling temp must be cleaned up, found {leftover:?}"
+        "the abandoned first attempt's temp must be gone, found {leftover:?}"
     );
 }
 
@@ -396,7 +731,7 @@ fn streaming_aborts_clean_on_producer_error() {
 #[test]
 fn m_ultra_identical() {
     let d = gen_fastq(120_000, 100, false);
-    assert_golden(&d, (20108, 0x263a96ed1b5a6428), |c| {
+    assert_golden(&d, (20124, 0x7ad5aa28b4702fc0), |c| {
         c.ultra = Some(1);
     });
 }
@@ -638,13 +973,21 @@ fn compress_archive_reference(
     fs::read(&out).unwrap()
 }
 
-fn assert_golden_reference(name: &str, bytes: &[u8], expected_fnv: u64) {
+/// Pin BOTH the length and the hash, like `assert_golden`.
+///
+/// Hash alone is what these five goldens used to pin, and it cost real verification:
+/// when the footer gained two bytes, the other 18 goldens each reported a length
+/// delta of exactly +2 — the invariant that makes a bulk regeneration checkable —
+/// while these five could only say "the hash moved", which is equally consistent with
+/// a genuine reference-mode regression. A hash proves inequality; only the length
+/// says HOW it changed.
+fn assert_golden_reference(name: &str, bytes: &[u8], want: (usize, u64)) {
     let got = archive_fingerprint(bytes);
     assert_eq!(
-        got.1, expected_fnv,
-        "reference golden '{name}' drift — got (len {}, 0x{:016x}), want 0x{:016x}; \
+        got, want,
+        "reference golden '{name}' drift — got (len {}, 0x{:016x}), want (len {}, 0x{:016x}); \
          regenerate intentionally if a deliberate format change landed",
-        got.0, got.1, expected_fnv
+        got.0, got.1, want.0, want.1
     );
 }
 
@@ -656,7 +999,7 @@ fn m_ref_default_single_chunk() {
     let reference = gen_reference(dir.path(), 2, 20_000);
     let (r1, r2) = gen_ref_reads(dir.path(), &reference, 3_000, 100, 0, 0);
     let bytes = compress_archive_reference(&reference, &r1, &r2, 1_000_000);
-    assert_golden_reference("m_ref_default_single_chunk", &bytes, 0xe9b635df275776cd);
+    assert_golden_reference("m_ref_default_single_chunk", &bytes, (9515, 0x35674a55e0463770));
 }
 
 #[test]
@@ -666,7 +1009,7 @@ fn m_ref_default_multichunk() {
     let reference = gen_reference(dir.path(), 2, 20_000);
     let (r1, r2) = gen_ref_reads(dir.path(), &reference, 3_000, 100, 0, 0);
     let bytes = compress_archive_reference(&reference, &r1, &r2, 1_000);
-    assert_golden_reference("m_ref_default_multichunk", &bytes, 0xa5f20ef635e38db0);
+    assert_golden_reference("m_ref_default_multichunk", &bytes, (16865, 0x6982124b2d094a57));
 }
 
 #[test]
@@ -676,7 +1019,7 @@ fn m_ref_with_unmapped_fallback_pool() {
     let reference = gen_reference(dir.path(), 2, 20_000);
     let (r1, r2) = gen_ref_reads(dir.path(), &reference, 3_000, 100, 7, 0);
     let bytes = compress_archive_reference(&reference, &r1, &r2, 1_000);
-    assert_golden_reference("m_ref_with_unmapped_fallback_pool", &bytes, 0x8c16f530f4074d89);
+    assert_golden_reference("m_ref_with_unmapped_fallback_pool", &bytes, (18861, 0x01714cfb716dbb01));
 }
 
 #[test]
@@ -688,7 +1031,7 @@ fn m_ref_all_mapped_no_fallback() {
     let reference = gen_reference(dir.path(), 2, 40_000);
     let (r1, r2) = gen_ref_reads(dir.path(), &reference, 3_000, 100, 0, 0);
     let bytes = compress_archive_reference(&reference, &r1, &r2, 1_000);
-    assert_golden_reference("m_ref_all_mapped_no_fallback", &bytes, 0x0ceb8f7e378f73dd);
+    assert_golden_reference("m_ref_all_mapped_no_fallback", &bytes, (17258, 0xd0ff4134e0854b26));
 }
 
 #[test]
@@ -699,5 +1042,209 @@ fn m_ref_with_edits() {
     let reference = gen_reference(dir.path(), 2, 20_000);
     let (r1, r2) = gen_ref_reads(dir.path(), &reference, 3_000, 100, 0, 25);
     let bytes = compress_archive_reference(&reference, &r1, &r2, 1_000);
-    assert_golden_reference("m_ref_with_edits", &bytes, 0xad091724280ec60b);
+    assert_golden_reference("m_ref_with_edits", &bytes, (33797, 0xcf7e0edc3619dd4e));
+}
+
+// ===========================================================================
+// Ultra: the archive must not depend on how many blocks are compressed at once
+// ===========================================================================
+
+/// Seeded pseudo-random reads. Unlike `gen_fastq`, every read differs, so the BWT
+/// blocks are not degenerate. xorshift64 with a fixed seed: no dependency, same bytes
+/// on every run.
+fn gen_random_reads(reads: usize, len: usize, fasta: bool) -> Vec<u8> {
+    gen_random_reads_with(reads, |_| len, fasta)
+}
+
+/// `gen_random_reads` with a length per read (`len_of(read index)`), for inputs whose
+/// chunks differ in size.
+fn gen_random_reads_with(reads: usize, len_of: impl Fn(usize) -> usize, fasta: bool) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut data = Vec::new();
+    for i in 0..reads {
+        let len = len_of(i);
+        data.push(if fasta { b'>' } else { b'@' });
+        data.extend_from_slice(format!("r{i}\n").as_bytes());
+        let mut bits = 0u64;
+        for j in 0..len {
+            if j % 32 == 0 {
+                bits = next();
+            }
+            data.push(b"ACGT"[(bits & 3) as usize]);
+            bits >>= 2;
+        }
+        data.push(b'\n');
+        if !fasta {
+            data.extend_from_slice(b"+\n");
+            for j in 0..len {
+                if j % 12 == 0 {
+                    bits = next();
+                }
+                data.push(b'#' + (bits & 31) as u8);
+                bits >>= 5;
+            }
+            data.push(b'\n');
+        }
+    }
+    data
+}
+
+/// Compress the same input through the engine with ultra level-1 parameters, once with
+/// one block at a time and once with three, and require: the two archive files are
+/// byte-identical, and the archive decompresses to the input.
+///
+/// The mode is built here, not through `--ultra`, so the test can choose a small
+/// `chunk_records` (the real levels need millions of reads per chunk) and choose
+/// `max_blocks` whatever the thread count of the machine running the test (no memory limit).
+fn assert_ultra_same_archive_at_one_and_three(reads: usize, len: usize, chunk_records: usize, fasta: bool) {
+    assert_ultra_same_archive_for(gen_random_reads(reads, len, fasta), chunk_records, fasta);
+}
+
+/// The comparison itself, for input the caller built.
+fn assert_ultra_same_archive_for(data: Vec<u8>, chunk_records: usize, fasta: bool) {
+    use super::compress_impl::{ChunkedMode, compress_chunked};
+
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("in.txt");
+    fs::write(&input, &data).unwrap();
+
+    let mut archives: Vec<Vec<u8>> = Vec::new();
+    for blocks in [1usize, 3] {
+        let out = dir.path().join(format!("blocks{blocks}.qz"));
+        let mut cfg = CompressConfig {
+            input: vec![input.clone()],
+            output: out.clone(),
+            working_dir: dir.path().to_path_buf(),
+            threads: 1,
+            ..CompressConfig::default()
+        };
+        cfg.ultra = Some(1);
+        cfg.fasta = fasta;
+        let mode = ChunkedMode::Ultra {
+            bsc_block_mb: 188,
+            chunk_records,
+            quality_sub_block: 250_000,
+            max_blocks: blocks,
+            memory_limit: u64::MAX,
+        };
+        compress_chunked(&cfg, mode).unwrap();
+        archives.push(fs::read(&out).unwrap());
+    }
+    assert!(
+        archives[0] == archives[1],
+        "ultra archive differs between 1 and 3 blocks at once ({} vs {} bytes)",
+        archives[0].len(),
+        archives[1].len()
+    );
+
+    let restored = dir.path().join("out.txt");
+    let dcfg = crate::cli::DecompressConfig {
+        input: dir.path().join("blocks3.qz"),
+        output: vec![restored.clone()],
+        working_dir: dir.path().to_path_buf(),
+        num_threads: 1,
+        gzipped: false,
+        gzip_level: 0,
+        force: true,
+    };
+    crate::compression::decompress(&dcfg).unwrap();
+    assert!(fs::read(&restored).unwrap() == data, "ultra archive must decode to the input");
+}
+
+/// Three chunks, each one 18,000,000-byte sequence block: over `MIN_MT_BLOCK_BYTES`
+/// under a 188 MiB target, so each takes libbsc's multithreaded coder, and with three
+/// workers three of those calls can be in flight at once. FASTA (no quality stream)
+/// keeps this to about 5 s in a debug build.
+#[test]
+fn ultra_big_blocks_same_archive_at_one_and_three_at_once() {
+    const READS_PER_CHUNK: usize = 60_000;
+    const READ_LEN: usize = 300;
+    // The premise of this test, checked when it is compiled: if the floor is ever raised
+    // past the block, the build says so instead of the test silently exercising the
+    // single-thread coder.
+    const { assert!(READS_PER_CHUNK * READ_LEN >= crate::compression::bsc::MIN_MT_BLOCK_BYTES) };
+    assert_ultra_same_archive_at_one_and_three(3 * READS_PER_CHUNK, READ_LEN, READS_PER_CHUNK, true);
+}
+
+/// Four chunks of 110,000 short reads: fqzcomp quality (chunk 0 has >= 100K reads),
+/// columnar headers and small sequence blocks, so three workers interleave every kind
+/// of job the engine has. About 6 s in a debug build.
+#[test]
+fn ultra_mixed_jobs_same_archive_at_one_and_three_workers() {
+    assert_ultra_same_archive_at_one_and_three(440_000, 20, 110_000, false);
+}
+
+/// A slow first chunk and three fast ones: chunk 0 is one sequence block of about 24 MB
+/// (over `MIN_MT_BLOCK_BYTES`, so the multithreaded coder), chunks 1 to 3 are 1.2 MB each.
+/// With three workers the later chunks are complete while chunk 0 is still being coded,
+/// so the ordered writer has to hold them back. This is the case that goes red when chunks
+/// are written in arrival order. The two tests above complete their chunks in order almost
+/// every time: under that break they stayed green in 9 of 10 runs.
+/// Read lengths alternate inside chunk 0 so that no constant read length is taken from it.
+#[test]
+fn ultra_slow_first_chunk_same_archive_at_one_and_three_workers() {
+    const READS_PER_CHUNK: usize = 60_000;
+    const { assert!(READS_PER_CHUNK * 400 >= crate::compression::bsc::MIN_MT_BLOCK_BYTES) };
+    let len_of = |i: usize| if i < READS_PER_CHUNK { 400 + (i % 2) } else { 20 };
+    let data = gen_random_reads_with(4 * READS_PER_CHUNK, len_of, true);
+    assert_ultra_same_archive_for(data, READS_PER_CHUNK, true);
+}
+
+/// The engine fits ultra's block count to the first chunk it read: with room for exactly
+/// two blocks it uses two workers, one byte less gives one, no limit gives `max_blocks`.
+/// The pool size is read back through the test-only `LAST_POOL_SIZE`.
+#[test]
+fn ultra_engine_fits_the_block_count_to_the_first_chunk() {
+    use super::compress_impl::{ChunkedMode, LAST_POOL_SIZE, compress_chunked};
+
+    const READS_PER_CHUNK: usize = 2_000;
+    const MIB: u64 = 1024 * 1024;
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("in.fa");
+    fs::write(&input, gen_random_reads(3 * READS_PER_CHUNK, 100, true)).unwrap();
+
+    // The first chunk's bytes, counted the way the engine counts them.
+    let first_chunk_bytes = {
+        let mut reader = crate::io::FastqReader::from_path_or_stdin(&input, true).unwrap();
+        let (records, _b, _o) = super::read_chunk_records(&mut reader, READS_PER_CHUNK).unwrap();
+        assert_eq!(records.len(), READS_PER_CHUNK);
+        super::ultra::payload_bytes(&records)
+    };
+    assert!(first_chunk_bytes > 200_000, "first chunk is {first_chunk_bytes} bytes");
+    // first chunk + 2 blocks x 188 MiB x 7 + 2 GiB: the model's peak for two blocks.
+    let two_blocks = first_chunk_bytes + 2 * 188 * MIB * 7 + 2 * 1024 * MIB;
+
+    // A QZ_COMPRESS_WORKERS in the environment lowers every count; allow for it.
+    let env_cap = std::env::var("QZ_COMPRESS_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 1);
+
+    for (limit, want) in [(u64::MAX, 3usize), (two_blocks, 2), (two_blocks - 1, 1), (0, 1)] {
+        let out = dir.path().join("out.qz");
+        let mut cfg = CompressConfig {
+            input: vec![input.clone()],
+            output: out.clone(),
+            working_dir: dir.path().to_path_buf(),
+            threads: 1,
+            ..CompressConfig::default()
+        };
+        cfg.ultra = Some(1);
+        cfg.fasta = true;
+        let mode = ChunkedMode::Ultra {
+            bsc_block_mb: 188,
+            chunk_records: READS_PER_CHUNK,
+            quality_sub_block: 250_000,
+            max_blocks: 3,
+            memory_limit: limit,
+        };
+        LAST_POOL_SIZE.with(|cell| cell.set(0));
+        compress_chunked(&cfg, mode).unwrap();
+        fs::remove_file(&out).unwrap();
+        let want = env_cap.map_or(want, |cap| want.min(cap));
+        assert_eq!(LAST_POOL_SIZE.with(|cell| cell.get()), want, "memory limit {limit}");
+    }
 }

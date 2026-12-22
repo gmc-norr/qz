@@ -40,16 +40,24 @@ pub(super) fn reject_unsupported(a: &CompressConfig) -> Result<()> {
 // Per-mate quality resolution
 // ---------------------------------------------------------------------------
 
-/// Resolve the quality codec for one mate from its first chunk's read count,
-/// mirroring single-end. Returns `(resolved_codec, directory_codec_byte)` where the
-/// byte is paired's role-local quality codec id: `Bsc = 1`, `Fqzcomp = 6`.
-pub(super) fn resolve_mate_quality(a: &CompressConfig, first_chunk_reads: usize) -> (QualityCompressor, u8) {
+/// Resolve the quality codec for one mate from its first chunk, mirroring single-end.
+/// Returns `(resolved_codec, directory_codec_byte)` where the byte is paired's
+/// role-local quality codec id: `Bsc = 1`, `Fqzcomp = 6`.
+///
+/// Takes the chunk rather than just its length because the codec choice depends on
+/// whether the data is fqz-ENCODABLE (no zero-length quality), not only on how much
+/// of it there is.
+pub(super) fn resolve_mate_quality(
+    a: &CompressConfig,
+    first_chunk: &[crate::io::FastqRecord],
+) -> (QualityCompressor, u8) {
     let resolved = crate::compression::resolve_quality_compressor(
         a.advanced.quality_compressor,
-        first_chunk_reads,
+        first_chunk.len(),
         a.quality_mode,
         a.no_quality,
         false, // paired does not support quality modeling/delta
+        crate::compression::chunk_has_empty_quality(first_chunk),
     );
     let codec = match resolved {
         QualityCompressor::Fqzcomp => CODEC_FQZCOMP,
@@ -303,11 +311,20 @@ fn read_entry_at(file: &mut std::fs::File, offset: u64, length: u64) -> Result<V
 }
 
 /// Append `n` reconstructed FASTQ records (`@id\nSEQ\n+\nQUAL\n`) to `w`.
+/// Emit one mate's decoded columns through the SHARED record formatter.
+///
+/// `layout` and `last_terminator_len` are what make this correct: the archive's line
+/// ending, and the terminator length for the batch's final record (the v5 footer's
+/// per-mate value on the last chunk, so an input that ended mid-terminator comes back
+/// byte-identical). This used to hardcode `\n` and `\n+\n`, which stripped every CR
+/// from a CRLF archive that reached the legacy path.
 fn emit_records<W: Write>(
     w: &mut W,
     ids: &[Vec<u8>],
     seqs: &[Vec<u8>],
     quals: &[Vec<u8>],
+    layout: crate::io::TextLayout,
+    last_terminator_len: usize,
 ) -> Result<()> {
     if seqs.len() != ids.len() || quals.len() != ids.len() {
         bail!(
@@ -317,6 +334,8 @@ fn emit_records<W: Write>(
             quals.len()
         );
     }
+    let nl_len = layout.nl().len();
+    let mut buf = Vec::new();
     for i in 0..ids.len() {
         // FASTQ requires the quality line to match the sequence length. Sequence and
         // quality come from independent streams, so a corrupt/crafted archive could
@@ -330,13 +349,21 @@ fn emit_records<W: Write>(
                 seqs[i].len()
             );
         }
-        // id already includes the leading '@'.
-        w.write_all(&ids[i])?;
-        w.write_all(b"\n")?;
-        w.write_all(&seqs[i])?;
-        w.write_all(b"\n+\n")?;
-        w.write_all(&quals[i])?;
-        w.write_all(b"\n")?;
+        let term = if i + 1 == ids.len() { last_terminator_len } else { nl_len };
+        buf.clear();
+        // id already includes the leading '@'; rc_flag 0 (the legacy path stores
+        // sequences in emit order); paired rejects --fasta and --no-quality.
+        crate::compression::decompress_impl::assemble_fastq_record(
+            &ids[i],
+            &seqs[i],
+            0,
+            crate::compression::decompress_impl::QualityInput::Decoded(&quals[i]),
+            false,
+            layout,
+            term,
+            &mut buf,
+        )?;
+        w.write_all(&buf)?;
     }
     Ok(())
 }
@@ -352,6 +379,10 @@ fn emit_records_interleaved<W: Write + ?Sized>(
     r2_ids: &[Vec<u8>],
     r2_seqs: &[Vec<u8>],
     r2_quals: &[Vec<u8>],
+    layout: crate::io::TextLayout,
+    // Terminator length for the FINAL emitted record, which interleaved means R2's
+    // last one. Every other record uses the archive's full line ending.
+    last_terminator_len: usize,
 ) -> Result<()> {
     if r1_ids.len() != r2_ids.len() {
         bail!(
@@ -360,11 +391,17 @@ fn emit_records_interleaved<W: Write + ?Sized>(
             r2_ids.len()
         );
     }
-    for i in 0..r1_ids.len() {
-        for (ids, seqs, quals) in [
+    let nl_len = layout.nl().len();
+    let mut buf = Vec::new();
+    let n = r1_ids.len();
+    for i in 0..n {
+        for (m, (ids, seqs, quals)) in [
             (r1_ids, r1_seqs, r1_quals),
             (r2_ids, r2_seqs, r2_quals),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if seqs[i].len() != quals[i].len() {
                 bail!(
                     "paired interleaved decode: record {i} quality length {} != sequence length {} (corrupt archive)",
@@ -372,12 +409,20 @@ fn emit_records_interleaved<W: Write + ?Sized>(
                     seqs[i].len()
                 );
             }
-            w.write_all(&ids[i])?;
-            w.write_all(b"\n")?;
-            w.write_all(&seqs[i])?;
-            w.write_all(b"\n+\n")?;
-            w.write_all(&quals[i])?;
-            w.write_all(b"\n")?;
+            let is_final = i + 1 == n && m == 1;
+            let term = if is_final { last_terminator_len } else { nl_len };
+            buf.clear();
+            crate::compression::decompress_impl::assemble_fastq_record(
+                &ids[i],
+                &seqs[i],
+                0,
+                crate::compression::decompress_impl::QualityInput::Decoded(&quals[i]),
+                false,
+                layout,
+                term,
+                &mut buf,
+            )?;
+            w.write_all(&buf)?;
         }
     }
     Ok(())
@@ -575,6 +620,9 @@ pub fn decompress_paired_v5(a: &DecompressConfig) -> Result<()> {
 
     // ---- v5 front header + footer + mixed-codec gate (shared with interleaved) ----
     let (hdr, dir, use_legacy) = parse_paired_v5_prelude(&a.input)?;
+    // The archive's own line ending. The legacy formatters below need it explicitly;
+    // the streaming engine derives the same value from `hdr` internally.
+    let layout = hdr.text_layout();
 
     // ---- Temp output files + drop guard ----
     // Draw one nonce per call; reuse it for tmp1/tmp2 AND the .bak names in
@@ -608,8 +656,15 @@ pub fn decompress_paired_v5(a: &DecompressConfig) -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("missing chunk {chunk_idx}"))?;
             let ((r1_ids, r1_seq, r1_qual), (r2_ids, r2_seq, r2_qual)) =
                 decode_chunk_v5(&mut file, ents, chunk_idx)?;
-            emit_records(&mut w1, &r1_ids, &r1_seq, &r1_qual)?;
-            emit_records(&mut w2, &r2_ids, &r2_seq, &r2_qual)?;
+            // Only the LAST chunk's final record uses the footer's terminator; every
+            // other record gets the full line ending. Per mate — R1 may end
+            // terminated while R2 does not.
+            let last = chunk_idx + 1 == dir.num_chunks;
+            let nl_len = layout.nl().len();
+            let t1 = if last { dir.final_terminator_len[0] as usize } else { nl_len };
+            let t2 = if last { dir.final_terminator_len[1] as usize } else { nl_len };
+            emit_records(&mut w1, &r1_ids, &r1_seq, &r1_qual, layout, t1)?;
+            emit_records(&mut w2, &r2_ids, &r2_seq, &r2_qual, layout, t2)?;
         }
     } else {
         crate::compression::decompress_impl::decompress_paired_streaming_v5(
@@ -647,6 +702,9 @@ pub fn decompress_paired_interleaved_v5(a: &DecompressConfig) -> Result<()> {
 
     // Header/footer + mixed-codec gate via the SAME prelude decompress_paired_v5 uses.
     let (hdr, dir, use_legacy) = parse_paired_v5_prelude(&a.input)?;
+    // The archive's own line ending. The legacy formatters below need it explicitly;
+    // the streaming engine derives the same value from `hdr` internally.
+    let layout = hdr.text_layout();
 
     // R1 + R2 records (cosmetic, for the progress log).
     let num_records = dir.num_reads.saturating_mul(2) as usize;
@@ -666,8 +724,12 @@ pub fn decompress_paired_interleaved_v5(a: &DecompressConfig) -> Result<()> {
                         .ok_or_else(|| anyhow::anyhow!("missing chunk {chunk_idx}"))?;
                     let ((r1_ids, r1_seq, r1_qual), (r2_ids, r2_seq, r2_qual)) =
                         decode_chunk_v5(&mut file, ents, chunk_idx)?;
+                    let last = chunk_idx + 1 == dir.num_chunks;
+                    let nl_len = layout.nl().len();
+                    let t = if last { dir.final_terminator_len[1] as usize } else { nl_len };
                     emit_records_interleaved(
                         w, &r1_ids, &r1_seq, &r1_qual, &r2_ids, &r2_seq, &r2_qual,
+                        layout, t,
                     )?;
                 }
                 Ok(())
@@ -712,10 +774,11 @@ impl Write for CrcWriter {
 /// `decode_chunk_v5`, feeding every reconstructed record (R1 then R2, in chunk
 /// order) into one CRC32 over the FASTQ bytes.
 ///
-/// **Fast** (`fast == true`): for every directory entry, read its bytes and
-/// CRC-verify each inline block frame via `decode_block_payloads` WITHOUT
-/// BSC-decoding; accumulate block + byte counts and cross-check the per-entry
-/// record-count sum.
+/// **Fast** (`fast == true`): walk every directory entry through the SHARED
+/// `decompress_impl::fast_verify_walk`, CRC-verifying each inline block frame via
+/// `decode_block_payloads` WITHOUT BSC-decoding; the walker accumulates block +
+/// byte counts and cross-checks the per-entry record-count sum, and this function
+/// turns the resulting `WalkStats` into paired's `VerifyResult`.
 /// Cosmetic `encoding_type` reported in a paired archive's `VerifyResult`
 /// (paired archives are identified on the wire by v5 `archive_type == 1`, not by
 /// this byte; this is purely a display tag for `qz verify`).
@@ -725,71 +788,62 @@ pub fn verify_paired_v5(
     input: &std::path::Path,
     fast: bool,
 ) -> Result<crate::compression::VerifyResult> {
-    use crate::compression::chunk_directory::{StreamRole, GLOBAL_SENTINEL};
+    use crate::compression::chunk_directory::{ChunkDirEntry, StreamRole, GLOBAL_SENTINEL};
     use crate::compression::{VerifyMode, VerifyResult};
     let started = std::time::Instant::now();
 
-    // v5 front header → header_end (footer byte-range source) lives in the
-    // locator, but read_v5_footer needs header_end as its scan anchor.
-    let mut prefix = [0u8; 8];
-    {
-        let mut hf = std::fs::File::open(input)?;
-        let mut got = 0usize;
-        while got < 8 {
-            match Read::read(&mut hf, &mut prefix[got..])? {
-                0 => break,
-                k => got += k,
-            }
-        }
-        if got < 8 {
-            bail!("paired v5 header truncated");
-        }
-    }
-    let header_end = u32::from_le_bytes(prefix[4..8].try_into().unwrap()) as u64;
-    let dir = crate::compression::chunk_directory::read_v5_footer(input, header_end)?;
-    crate::compression::paired::format::validate_paired_directory(&dir)?;
-    let mut file = std::fs::File::open(input)?;
+    // Go through the SAME prelude `decompress_paired_v5` uses. Verify previously
+    // read only the 8-byte prefix for `header_end`, so it never parsed the front
+    // header and could not see corruption or tampering there — it reported OK on
+    // archives `decompress` refuses, and on archives `decompress` silently decodes
+    // differently (a flipped `FLAG_FASTA` drops every quality line). A verifier that
+    // validates less than the decoder is worse than no verifier, so there is one
+    // prelude and both callers use it.
+    let (_hdr, dir, _mixed_r2_header_codec) = parse_paired_v5_prelude(input)?;
+    // Deep verify reconstructs the SAME bytes decode emits, so it needs the same
+    // layout. It previously shared the hardcoded-LF formatter, which is why verify
+    // passed on the very archives decode was corrupting: the oracle had the bug too.
+    let layout = _hdr.text_layout();
 
     // 2 mates per pair; num_reads (footer) is the per-lane pair count.
     let num_reads = dir.num_reads.saturating_mul(2) as usize;
 
     if fast {
-        let mut blocks_verified: u32 = 0;
-        let mut total_bytes: u64 = 0;
-        let mut headers_len: usize = 0;
-        let mut sequences_len: usize = 0;
-        let mut qualities_len: usize = 0;
-
-        for e in &dir.entries {
-            // The whole-archive ChunkDecodedSizes global is a bare single-end frame, not a
-            // paired `write_segment_blob` blob, so it can't be parsed as a paired segment.
-            // It's a tiny raw table (re-validated by read_chunk_layout on the direct-write
-            // path); skip it here.
-            if e.chunk_index == GLOBAL_SENTINEL {
-                continue;
-            }
-            let bytes = read_entry_at(&mut file, e.offset, e.length)?;
-            let pls = streams::decode_block_payloads(&bytes)?; // CRC-verifies every block
-            blocks_verified += pls.len() as u32;
-            total_bytes += bytes.len() as u64;
+        // Paired's convention: tally the WHOLE entry, block headers included.
+        // (Single-end tallies only payload bytes; the modes deliberately disagree,
+        // which is why the tally is the decomposer's third return value and not
+        // something the shared walker decides.)
+        // Paired POPULATES the per-role compressed lengths (cluster and reference
+        // report zeroes). They are accumulated HERE, in the decomposer's own captured
+        // state — what its `FnMut` bound is for — not by the shared walker, which
+        // three of its four callers would only throw away.
+        let (mut headers_len, mut sequences_len, mut qualities_len) = (0usize, 0usize, 0usize);
+        let mut decompose = |e: &ChunkDirEntry, bytes: &[u8]| -> Result<(u32, u64, u64)> {
+            let pls = streams::decode_block_payloads(bytes)?; // CRC-verifies every block
             let rc_sum: u64 = pls.iter().map(|(rc, _)| *rc as u64).sum();
-            if rc_sum != e.record_count {
-                bail!(
-                    "entry (chunk {}, mate {}, role {:?}) block record_count sum {} != {}",
-                    e.chunk_index,
-                    e.mate,
-                    e.role,
-                    rc_sum,
-                    e.record_count
-                );
-            }
             match e.role {
                 StreamRole::Headers | StreamRole::HeaderDelta => headers_len += bytes.len(),
                 StreamRole::Sequence => sequences_len += bytes.len(),
                 StreamRole::Qual => qualities_len += bytes.len(),
-                other => bail!("unexpected paired v5 stream role {other:?}"),
+                // Not a role check: `parse_paired_v5_prelude` above ran
+                // `validate_paired_directory`, which already bails on any (mate, role,
+                // codec) outside {(1|2, Headers), (2, HeaderDelta), (1|2, Sequence),
+                // (1|2, Qual)} plus the mate-0 ChunkDecodedSizes global (skipped by
+                // the walk). It is the guarantor of the role set; nothing else arrives.
+                _ => {}
             }
-        }
+            Ok((pls.len() as u32, rc_sum, bytes.len() as u64))
+        };
+        // skip_global = true: the whole-archive ChunkDecodedSizes global is a bare
+        // single-end frame, not a paired `write_segment_blob` blob, so it can't be
+        // parsed as a paired segment. It's a tiny raw table (re-validated by
+        // read_chunk_layout on the direct-write path); skip it here.
+        let stats = crate::compression::decompress_impl::fast_verify_walk(
+            input,
+            &dir,
+            true,
+            &mut decompose,
+        )?;
 
         return Ok(VerifyResult {
             num_reads,
@@ -801,14 +855,17 @@ pub fn verify_paired_v5(
             qualities_compressed_len: qualities_len,
             crc32: 0,
             r2_crc32: None, // fast verify does not separate the R1/R2 reconstruction
-            total_bytes,
-            blocks_verified,
+            total_bytes: stats.total_bytes,
+            blocks_verified: stats.blocks_verified,
             mode: VerifyMode::Fast,
             elapsed_secs: started.elapsed().as_secs_f64(),
         });
     }
 
     // ---- Deep: reconstruct + CRC over FASTQ bytes ----
+    // Opened HERE, not before the `fast` branch: since the fast path moved onto the
+    // shared `fast_verify_walk` (which opens its own handle) this is the only user.
+    let mut file = std::fs::File::open(input)?;
     let by_chunk = entries_by_chunk_v5(&dir);
     let mut sink = CrcWriter {
         crc: flate2::Crc::new(),
@@ -854,8 +911,12 @@ pub fn verify_paired_v5(
                 .ok_or_else(|| anyhow::anyhow!("missing chunk {chunk_idx}"))?;
             let ((r1_ids, r1_seq, r1_qual), (r2_ids, r2_seq, r2_qual)) =
                 decode_chunk_v5(&mut file, ents, chunk_idx)?;
-            emit_records(&mut sink, &r1_ids, &r1_seq, &r1_qual)?;
-            emit_records(&mut sink2, &r2_ids, &r2_seq, &r2_qual)?;
+            let last = chunk_idx + 1 == dir.num_chunks;
+            let nl_len = layout.nl().len();
+            let t1 = if last { dir.final_terminator_len[0] as usize } else { nl_len };
+            let t2 = if last { dir.final_terminator_len[1] as usize } else { nl_len };
+            emit_records(&mut sink, &r1_ids, &r1_seq, &r1_qual, layout, t1)?;
+            emit_records(&mut sink2, &r2_ids, &r2_seq, &r2_qual, layout, t2)?;
         }
     } else {
         let (hdr, _header_end) = crate::compression::decompress_impl::read_fixed_header(input)?;
@@ -960,10 +1021,22 @@ mod fqz_quality_wiring_tests {
         c
     }
 
+    /// `n` minimal records with non-empty quality — the codec resolver reads only
+    /// the length and whether any quality is empty.
+    fn chunk(n: usize) -> Vec<crate::io::FastqRecord> {
+        (0..n)
+            .map(|i| crate::io::FastqRecord {
+                id: format!("@r{i}").into_bytes(),
+                sequence: b"ACGT".to_vec(),
+                quality: Some(b"IIII".to_vec()),
+            })
+            .collect()
+    }
+
     #[test]
     fn explicit_fqzcomp_resolves_to_codec_6() {
         let c = cfg(QualityCompressor::Fqzcomp);
-        let (resolved, codec) = resolve_mate_quality(&c, 10);
+        let (resolved, codec) = resolve_mate_quality(&c, &chunk(10));
         assert!(matches!(resolved, QualityCompressor::Fqzcomp));
         assert_eq!(codec, 6, "fqzcomp must map to paired quality codec 6");
     }
@@ -971,7 +1044,7 @@ mod fqz_quality_wiring_tests {
     #[test]
     fn auto_small_input_stays_bsc() {
         let c = cfg(QualityCompressor::Auto);
-        let (resolved, codec) = resolve_mate_quality(&c, 10);
+        let (resolved, codec) = resolve_mate_quality(&c, &chunk(10));
         assert!(matches!(resolved, QualityCompressor::Bsc));
         assert_eq!(codec, 1);
     }
@@ -982,7 +1055,7 @@ mod fqz_quality_wiring_tests {
         // resolves to fqzcomp (codec 6) in paired mode.
         let c = cfg(QualityCompressor::Auto);
         let big = 100_001; // MIN_READS_QUALITY_CTX is 100_000
-        let (resolved, codec) = resolve_mate_quality(&c, big);
+        let (resolved, codec) = resolve_mate_quality(&c, &chunk(big));
         assert!(matches!(resolved, QualityCompressor::Fqzcomp));
         assert_eq!(codec, 6);
     }
@@ -1071,6 +1144,7 @@ mod v5_roundtrip_tests {
     use crate::compression::chunk_directory::{
         ChunkDirectory, ENTRY_BYTES, StreamRole, footer_crc32,
     };
+    use crate::compression::v5_layout;
     use tempfile::TempDir;
 
     /// Build one FASTQ string from `(id_without_@, seq, qual)` triples. The stored
@@ -1089,6 +1163,77 @@ mod v5_roundtrip_tests {
             s.push('\n');
         }
         s.into_bytes()
+    }
+
+    /// Build a paired archive and return `(tempdir, archive path)` so the caller can
+    /// tamper with the bytes on disk. The dir must be kept alive by the caller.
+    fn paired_archive_for_tampering() -> (TempDir, std::path::PathBuf) {
+        let recs: Vec<(String, String, String)> = (0..200)
+            .map(|i| {
+                (
+                    format!("SRR1.{i} {i}:N:0:ACGT"),
+                    "ACGTACGTACGTACGTACGT".to_string(),
+                    "IIIIIIIIIIIIIIIIIIII".to_string(),
+                )
+            })
+            .collect();
+        let dir = TempDir::new().unwrap();
+        let r1_path = dir.path().join("r1.fastq");
+        let r2_path = dir.path().join("r2.fastq");
+        let archive = dir.path().join("paired.qz");
+        std::fs::write(&r1_path, fastq_string(&recs)).unwrap();
+        std::fs::write(&r2_path, fastq_string(&recs)).unwrap();
+        let mut cfg = CompressConfig {
+            input: vec![r1_path, r2_path],
+            output: archive.clone(),
+            working_dir: dir.path().to_path_buf(),
+            threads: 1,
+            ..CompressConfig::default()
+        };
+        cfg.advanced.chunk_records = 100;
+        super::compress_paired_v5(&cfg).expect("compress_paired_v5 failed");
+        (dir, archive)
+    }
+
+    /// `verify` must REFUSE an archive whose front header was modified.
+    ///
+    /// `verify_paired_v5` read only the 8-byte prefix for `header_end` and never
+    /// parsed the header, so it could not see the tampering that `decompress`
+    /// reacts to. Clearing `FLAG_FASTA`'s neighbour bits changed what decode emits
+    /// while verify still reported OK — a verifier that approves an archive the
+    /// decoder mishandles is worse than no verifier.
+    #[test]
+    fn verify_rejects_a_tampered_front_header() {
+        for flip in [
+            (9usize, 0x04u8, "flags/FLAG_FASTA"),
+            (8, 0x02, "encoding_type"),
+            (10, 0x01, "quality_binning_code"),
+            (11, 0x02, "quality_compressor_code"),
+        ] {
+            let (_dir, archive) = paired_archive_for_tampering();
+            let mut bytes = std::fs::read(&archive).unwrap();
+            bytes[flip.0] ^= flip.1;
+            std::fs::write(&archive, &bytes).unwrap();
+            for fast in [false, true] {
+                let res = super::verify_paired_v5(&archive, fast);
+                assert!(
+                    res.is_err(),
+                    "verify(fast={fast}) accepted an archive with a flipped {} byte",
+                    flip.2
+                );
+            }
+        }
+    }
+
+    /// An intact archive must still verify in both modes — the guard above must not
+    /// have been bought by rejecting everything.
+    #[test]
+    fn verify_accepts_an_intact_paired_archive() {
+        let (_dir, archive) = paired_archive_for_tampering();
+        for fast in [false, true] {
+            super::verify_paired_v5(&archive, fast)
+                .unwrap_or_else(|e| panic!("verify(fast={fast}) rejected an intact archive: {e}"));
+        }
     }
 
     /// Read the v5 front header's `header_size` (u32 LE at bytes [4..8]) — the
@@ -1321,11 +1466,12 @@ mod v5_roundtrip_tests {
         // Locator: last 20 bytes = [footer_len u64][crc u32][magic 8].
         let footer_len = u64::from_le_bytes(bytes[len - 20..len - 12].try_into().unwrap()) as usize;
         let footer_start = len - 20 - footer_len;
-        // Footer body: [num_reads u64][num_chunks u32][n_entries u32] = 16-byte
-        // prefix, then ENTRY_BYTES-sized entries. Within an entry, `length` follows
+        // Entry 0's offset comes from `v5_layout`, the one shared definition of the
+        // footer-body layout, so this can't drift stale again the way a hand-restated
+        // prefix constant already has twice. Within an entry, `length` follows
         // chunk_index(4)+role(1)+mate(1)+codec(1)+offset(8) = 15 bytes, and is itself
         // 8 bytes followed by record_count(8) — i.e. at ENTRY_BYTES-8-8 = 15.
-        let entry0 = footer_start + 16; // FOOTER_PREFIX (num_reads+num_chunks+n_entries)
+        let entry0 = v5_layout::entry_offset(footer_start, 0);
         let length_off = entry0 + (ENTRY_BYTES - 8 - 8);
         // A large-but-non-overflowing length: enough that offset+length runs past
         // footer_start (so the span check fires) WITHOUT overflowing u64 (which

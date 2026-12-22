@@ -204,7 +204,7 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or(2_500_000);
     let mut reader = RawBamReader::from_path(Path::new(&path))?;
     let recs = reader.read_chunk(n)?;
-    let consensus = ChunkConsensus::build(&recs, None);
+    let consensus = ChunkConsensus::build(&recs, None)?;
 
     let mut had_md = 0usize;
     let mut derive_fail = 0usize;

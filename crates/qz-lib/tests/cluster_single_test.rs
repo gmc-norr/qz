@@ -7,6 +7,7 @@
 /// No pub(crate) cluster internals are called here — this compiles as a separate
 /// external test crate and can only see the public surface.
 use qz_lib::cli::{ClusterOptions, CompressConfig, DecompressConfig, VerifyConfig};
+use roundtrip_oracle::{Fidelity, assert_roundtrip};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -69,35 +70,23 @@ fn write_fastq_mixed(path: &Path) {
     fs::write(path, buf.as_bytes()).unwrap();
 }
 
-/// Parse `path` as a FASTQ and return a SORTED multiset of (header, seq, qual) byte
-/// tuples. Sorting makes comparison order-independent (set-lossless). Because cluster
-/// has no byte-identical golden, this helper IS the safety net — so it parses
-/// STRICTLY: the file must be a whole number of well-formed 4-line records (`@`
-/// header, `+` separator, seq.len() == qual.len()), not a lenient line scan that
-/// would silently absorb a line-structure corruption.
-fn multiset(path: &Path) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    let data = fs::read(path).unwrap();
-    // A well-formed FASTQ ends with a trailing '\n', so the final split element is
-    // empty — drop exactly that one, then require a whole number of 4-line records.
-    let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
-    if lines.last() == Some(&&b""[..]) {
-        lines.pop();
-    }
-    assert!(
-        lines.len().is_multiple_of(4),
-        "FASTQ {} is not a whole number of 4-line records ({} lines)",
-        path.display(),
-        lines.len()
+/// Assert the cluster round-trip is set-lossless.
+///
+/// Cluster (`archive_type` 3) DROPS RECORD ORDER by design, so the shared oracle's
+/// `RecordMultiset` is the fidelity this mode is entitled to — and no more: every
+/// record must still come back byte-exact, quality and line terminators included,
+/// and the multiset comparison catches a dropped OR duplicated record, which a set
+/// comparison would not. Because cluster has no byte-identical golden, this
+/// assertion IS the safety net, so the oracle parses strictly: a stream that is
+/// not a whole number of well-formed 4-line records fails rather than being
+/// absorbed.
+fn assert_set_lossless(context: &str, input: &Path, output: &Path) {
+    assert_roundtrip(
+        context,
+        Fidelity::RecordMultiset,
+        &fs::read(input).unwrap(),
+        &fs::read(output).unwrap(),
     );
-    let mut records = Vec::with_capacity(lines.len() / 4);
-    for rec in lines.chunks_exact(4) {
-        assert_eq!(rec[0].first(), Some(&b'@'), "record header must start with '@'");
-        assert_eq!(rec[2].first(), Some(&b'+'), "record separator must be '+'");
-        assert_eq!(rec[1].len(), rec[3].len(), "seq/qual length mismatch");
-        records.push((rec[0].to_vec(), rec[1].to_vec(), rec[3].to_vec()));
-    }
-    records.sort_unstable();
-    records
 }
 
 /// Build a CompressConfig with cluster mode enabled, using a dedicated working_dir subdir.
@@ -211,14 +200,7 @@ fn roundtrip_multiset_and_determinism() {
     fs::create_dir_all(&wdir_dec).unwrap();
     let back = decompress_cluster_to(&wdir_dec, &a, "back.fastq");
 
-    let ms_in = multiset(&input);
-    let ms_back = multiset(&back);
-    assert_eq!(
-        ms_in.len(),
-        ms_back.len(),
-        "read count must be preserved (set-lossless)"
-    );
-    assert_eq!(ms_in, ms_back, "cluster round-trip is set-lossless");
+    assert_set_lossless("qz cluster single-end, mixed corpus", &input, &back);
 
     // Verify integrity
     assert!(verify_ok(&a, &wdir_dec), "verify must pass on cluster archive");
@@ -263,7 +245,7 @@ fn variable_length_and_edge_cases() {
         };
         qz_lib::compression::decompress(&dc).unwrap();
 
-        assert_eq!(multiset(&fq), multiset(&out_fq), "empty: set-lossless");
+        assert_set_lossless("qz cluster single-end, empty input", &fq, &out_fq);
         assert!(verify_ok(&arc, &wdir), "empty: verify ok");
     }
 
@@ -300,7 +282,7 @@ fn variable_length_and_edge_cases() {
         };
         qz_lib::compression::decompress(&dc).unwrap();
 
-        assert_eq!(multiset(&fq), multiset(&out_fq), "single: set-lossless");
+        assert_set_lossless("qz cluster single-end, one record", &fq, &out_fq);
         assert!(verify_ok(&arc, &wdir), "single: verify ok");
     }
 
@@ -345,7 +327,7 @@ fn variable_length_and_edge_cases() {
         };
         qz_lib::compression::decompress(&dc).unwrap();
 
-        assert_eq!(multiset(&fq), multiset(&out_fq), "varlen: set-lossless");
+        assert_set_lossless("qz cluster single-end, variable read lengths", &fq, &out_fq);
         assert!(verify_ok(&arc, &wdir), "varlen: verify ok");
     }
 }
@@ -429,17 +411,8 @@ fn reverse_complement_path_roundtrips() {
     };
     qz_lib::compression::decompress(&dc).unwrap();
 
-    let ms_in = multiset(&fq);
-    let ms_back = multiset(&out_fq);
-    assert_eq!(
-        ms_in.len(),
-        ms_back.len(),
-        "RC-flip round-trip: read count preserved"
-    );
-    assert_eq!(
-        ms_in, ms_back,
-        "RC-flip round-trip must be set-lossless (flipped reads restored to original orientation)"
-    );
+    // Flipped reads must come back in their ORIGINAL orientation.
+    assert_set_lossless("qz cluster single-end, RC-flip path", &fq, &out_fq);
     assert!(verify_ok(&arc, &wdir), "RC-flip: verify ok");
 }
 
@@ -491,16 +464,144 @@ fn real_data_smoke() {
     };
     qz_lib::compression::decompress(&dc).unwrap();
 
-    let ms_in = multiset(&real_data);
-    let ms_back = multiset(&out_fq);
-    assert_eq!(
-        ms_in.len(),
-        ms_back.len(),
-        "real_data: read count preserved"
-    );
-    assert_eq!(ms_in, ms_back, "real_data: set-lossless round-trip");
+    assert_set_lossless("qz cluster single-end, real data", &real_data, &out_fq);
 
     let verified = verify_ok(&arc, &wdir);
     eprintln!("real_data_smoke: verify={verified}");
     assert!(verified, "real_data: verify must pass");
+}
+
+/// Cluster REORDERS reads, so "the last record" differs between input and output.
+/// The final terminator is nonetheless a property of the FILE and must survive.
+#[test]
+fn cluster_preserves_a_missing_final_terminator() {
+    let d = TempDir::new().unwrap();
+    let input = d.path().join("in.fastq");
+    // VARIED sequences, so clustering genuinely reorders. With identical sequences the
+    // sort is a no-op and the last record stays last — the test would pass without ever
+    // exercising the thing it exists to check.
+    let bases = [b'A', b'C', b'G', b'T'];
+    let mut s = String::new();
+    for i in 0..400usize {
+        let seq: String = (0..10)
+            .map(|j| bases[(i * 7 + j * 3) % 4] as char)
+            .collect();
+        s.push_str(&format!("@r{i}\n{seq}\n+\nIIIIIIIIII"));
+        if i + 1 < 400 {
+            s.push('\n');
+        }
+    }
+    assert!(!s.ends_with('\n'), "fixture must be unterminated");
+    fs::write(&input, &s).unwrap();
+
+    let archive = compress_cluster_to(d.path(), &input, "c.qz");
+    let out = decompress_cluster_to(d.path(), &archive, "out.fastq");
+    let got = fs::read(&out).unwrap();
+    assert_eq!(got.len(), s.len(), "output length changed");
+    assert_roundtrip(
+        "qz cluster, no final terminator",
+        Fidelity::RecordMultiset,
+        s.as_bytes(),
+        &got,
+    );
+}
+
+/// Cluster used to hardcode LF, so a CRLF input came back with an LF-only separator
+/// line. Its checksum could not see that: it hashes header/sequence/quality and never
+/// the separator.
+#[test]
+fn cluster_preserves_crlf() {
+    let d = TempDir::new().unwrap();
+    let input = d.path().join("in.fastq");
+    let mut s = String::new();
+    for i in 0..400usize {
+        s.push_str(&format!("@r{i}\r\nACGTACGTAC\r\n+\r\nIIIIIIIIII\r\n"));
+    }
+    fs::write(&input, &s).unwrap();
+
+    let archive = compress_cluster_to(d.path(), &input, "c.qz");
+    let out = decompress_cluster_to(d.path(), &archive, "out.fastq");
+    let got = fs::read(&out).unwrap();
+    assert_eq!(got.len(), s.len(), "output length changed — CRLF lost?");
+    assert!(
+        got.windows(3).any(|w| w == b"\r\n+"),
+        "the separator line must keep its CRLF"
+    );
+    assert_roundtrip("qz cluster, CRLF", Fidelity::RecordMultiset, s.as_bytes(), &got);
+}
+
+/// Cluster does not store the '+' line's content, so a `+id` separator cannot be
+/// reproduced. Refuse it rather than silently rewrite it to a bare '+'.
+#[test]
+fn cluster_refuses_a_plus_line_that_repeats_the_id() {
+    let d = TempDir::new().unwrap();
+    let input = d.path().join("in.fastq");
+    let mut s = String::new();
+    for i in 0..400usize {
+        s.push_str(&format!("@r{i}\nACGTACGTAC\n+r{i}\nIIIIIIIIII\n"));
+    }
+    fs::write(&input, &s).unwrap();
+
+    let sub = d.path().join("wdir");
+    fs::create_dir_all(&sub).unwrap();
+    let cfg = CompressConfig {
+        input: vec![input],
+        output: d.path().join("c.qz"),
+        working_dir: sub,
+        threads: 2,
+        cluster: Some(ClusterOptions::default()),
+        force: true,
+        ..CompressConfig::default()
+    };
+    let err = qz_lib::compression::compress(&cfg)
+        .expect_err("a '+id' separator must be refused in cluster mode");
+    let msg = err.to_string();
+    assert!(msg.contains("separator"), "error must name the separator: {msg}");
+    assert!(msg.contains("--cluster"), "error must say which mode: {msg}");
+}
+
+/// Review 2026-09-05, finding 2. Cluster's reader returned a terminator's byte COUNT, and
+/// `peek_text_layout` only ever reads the FIRST record — so a later record with a different
+/// ending was re-emitted at the same length with different bytes. A `\n` in a CRLF file
+/// came back as `\r`, and a `\r\r` came back as `\r\n`. Neither the output length nor
+/// cluster's deep verify could see it: that checksum hashes header/sequence/quality, not
+/// the terminators.
+#[test]
+fn cluster_refuses_a_late_line_ending_that_differs_from_the_first() {
+    let td = TempDir::new().unwrap();
+    let d = td.path();
+    let first = b"@r0\r\nACGT\r\n+\r\nIIII\r\n";
+
+    let attempt = |name: &str, tail: &[u8]| -> anyhow::Result<()> {
+        let input = d.join(format!("{name}.fastq"));
+        fs::write(&input, [first.as_slice(), tail].concat()).unwrap();
+        let sub = d.join(format!("{name}_wdir"));
+        fs::create_dir_all(&sub).unwrap();
+        qz_lib::compression::compress(&CompressConfig {
+            input: vec![input],
+            output: d.join(format!("{name}.qz")),
+            working_dir: sub,
+            threads: 1,
+            cluster: Some(ClusterOptions::default()),
+            force: true,
+            ..CompressConfig::default()
+        })
+    };
+
+    // Control: a uniform CRLF file whose LAST record stops at a bare `\r` is SUPPORTED —
+    // that half-terminator is exactly what the v5 footer records. Refusing it would make
+    // this test pass for the wrong reason.
+    attempt("ok_bare_cr", b"@r1\r\nTGCA\r\n+\r\nJJJJ\r").expect("a short final terminator is supported");
+    attempt("ok_full", b"@r1\r\nTGCA\r\n+\r\nJJJJ\r\n").expect("a fully terminated CRLF file must compress");
+
+    for (name, tail, why) in [
+        ("mixed_lf", b"@r1\r\nTGCA\r\n+\r\nJJJJ\n".as_slice(), "a later LF in a CRLF file"),
+        ("double_cr", b"@r1\r\nTGCA\r\n+\r\nJJJJ\r\r".as_slice(), "a malformed CR run"),
+    ] {
+        let err = attempt(name, tail).expect_err(&format!("{why} must be refused")).to_string();
+        assert!(
+            err.contains("line ending") || err.contains("line terminator"),
+            "{why}: refused for the wrong reason: {err}"
+        );
+    }
 }

@@ -9,7 +9,8 @@ description = "Benchmarking tools for QZ FASTQ compression"
 [dependencies]
 qz-lib = { workspace = true }
 strobealign = { path = "../strobealign" }
-mimalloc = "0.1.50"
+# `no_thp`: see the note on this dependency in crates/qz-cli/Cargo.toml.
+mimalloc = { version = "0.1.50", features = ["no_thp"] }
 rayon.workspace = true
 rustc-hash.workspace = true
 syncmers.workspace = true

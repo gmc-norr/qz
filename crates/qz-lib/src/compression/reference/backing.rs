@@ -10,6 +10,7 @@
 //! re-validates ordering/overlap via `from_intervals`.
 
 use super::super::dna_utils::{read_varint, write_varint};
+use crate::bounded_read;
 use anyhow::{Result, bail};
 
 /// A contiguous covered region on one reference sequence.
@@ -335,10 +336,6 @@ impl PackedBacking {
 
 use super::super::bsc;
 
-/// On-disk size of one v4 block header (`block_len u32 | record_count u32 | crc
-/// u32`). Used as the per-block lower bound for the `num_blocks` DoS guard.
-const V4_BLOCK_HEADER_LEN: usize = 12;
-
 /// Write the 2-bit packed consensus as a stream of BSC-compressed v4 blocks.
 ///
 /// `block_bases` is the number of bases per block (last block = remainder); it
@@ -467,20 +464,21 @@ pub fn read_packed_backing_with_bitmap(
 /// byte buffer (`total_records.div_ceil(records_per_byte)` bytes).
 fn read_blocks_into(data: &[u8], total_records: usize, bits_per_record: bool) -> Result<Vec<u8>> {
     let records_per_byte = if bits_per_record { 8usize } else { 4usize };
-    let mut cursor: &[u8] = data;
-    let hdr_blocks = read_u32_le(&mut cursor)?;
-    let num_blocks = hdr_blocks as usize;
-    // Upfront DoS bound: every block carries at least a 12-byte v4 header, so a
-    // declared `num_blocks` larger than `remaining / 12` cannot be honest. Reject
-    // before the loop (which would otherwise iterate up to ~4B times on a hostile
-    // num_blocks before the cursor runs dry).
-    if num_blocks > cursor.len() / V4_BLOCK_HEADER_LEN {
-        bail!(
-            "consensus block stream: declared {num_blocks} blocks exceeds {} possible in {} remaining bytes",
-            cursor.len() / V4_BLOCK_HEADER_LEN,
-            cursor.len()
-        );
-    }
+    // Upfront DoS bound: every block carries at least a
+    // `bsc::BLOCK_FRAME_HEADER_LEN`-byte frame header, so a declared `num_blocks`
+    // larger than `remaining / 12` cannot be honest. It is the reader's cap rather than a check on the next line, so the
+    // count cannot be read without it — and the rejection still happens before the
+    // loop, which would otherwise iterate up to ~4B times on a hostile num_blocks
+    // before the cursor runs dry.
+    let mut prefix = 0usize;
+    let max_blocks = data.len().saturating_sub(size_of::<u32>()) / bsc::BLOCK_FRAME_HEADER_LEN;
+    let num_blocks = bounded_read::read_u32_le_capped(
+        data,
+        &mut prefix,
+        "consensus block stream: num_blocks",
+        max_blocks,
+    )?;
+    let mut cursor: &[u8] = &data[prefix..];
 
     // `total_records` derives from an untrusted footer count (the v5 footer CRC is
     // recomputable, not a MAC). BEFORE committing the `out_len`-sized reassembly
@@ -605,18 +603,19 @@ fn read_blocks_into(data: &[u8], total_records: usize, bits_per_record: bool) ->
 /// Returns `(num_blocks_verified, Σ record_count)`. This is the consensus/bitmap
 /// analogue of `streams::decode_block_payloads` — same CRC scope, no codec decode.
 pub fn verify_block_stream_crc(data: &[u8]) -> Result<(u32, u64)> {
-    let mut cursor: &[u8] = data;
-    let num_blocks = read_u32_le(&mut cursor)?;
-    // Upfront DoS bound: each block is at least a 12-byte v4 header, so a declared
-    // num_blocks larger than `remaining / 12` is impossible — reject before the
-    // loop (mirrors `read_blocks_into`).
-    if num_blocks as usize > cursor.len() / V4_BLOCK_HEADER_LEN {
-        bail!(
-            "block stream: declared {num_blocks} blocks exceeds {} possible in {} remaining bytes",
-            cursor.len() / V4_BLOCK_HEADER_LEN,
-            cursor.len()
-        );
-    }
+    // Upfront DoS bound: each block is at least a `bsc::BLOCK_FRAME_HEADER_LEN`-byte
+    // frame header, so a declared num_blocks larger than `remaining / 12` is impossible.
+    // Carried as the reader's cap, so it is rejected before the loop (mirrors
+    // `read_blocks_into`).
+    let mut prefix = 0usize;
+    let max_blocks = data.len().saturating_sub(size_of::<u32>()) / bsc::BLOCK_FRAME_HEADER_LEN;
+    let num_blocks = bounded_read::read_u32_le_capped(
+        data,
+        &mut prefix,
+        "block stream: num_blocks",
+        max_blocks,
+    )?;
+    let mut cursor: &[u8] = &data[prefix..];
     let mut blocks: u32 = 0;
     let mut record_sum: u64 = 0;
     for b in 0..num_blocks {
@@ -643,16 +642,6 @@ pub fn verify_block_stream_crc(data: &[u8]) -> Result<(u32, u64)> {
         );
     }
     Ok((blocks, record_sum))
-}
-
-/// Read a little-endian u32 from the front of `cursor`, advancing it.
-fn read_u32_le(cursor: &mut &[u8]) -> Result<u32> {
-    if cursor.len() < 4 {
-        bail!("consensus block stream: truncated num_blocks prefix");
-    }
-    let v = u32::from_le_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]);
-    *cursor = &cursor[4..];
-    Ok(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -766,6 +755,33 @@ impl Iterator for FlatRefIter<'_> {
     }
 }
 
+/// Codec for one packed-backing block, chosen by the block's ACTUAL size.
+///
+/// At or above [`bsc::MIN_MT_BLOCK_BYTES`], libbsc's multithreaded adaptive
+/// coder is a win on BOTH axes: measured on the real 2-bit-packed chr20 bytes
+/// (15.4 MiB) it is 3.1x faster than the static coder (2.265s -> 0.735s) AND
+/// 0.595% smaller (13,899,058 -> 13,816,330 bytes). Its output is byte-stable
+/// across runs (50/50 identical), so the gain is the static->adaptive model, not
+/// the threading.
+///
+/// Below the floor we keep the static coder byte-for-byte. That is a deliberate
+/// choice, not just the safe fallback: single-threaded *adaptive* would be the
+/// same 0.595% smaller but ~37% SLOWER (2.265s -> 3.112s), so routing small
+/// blocks there would buy ratio with a speed regression on precisely the inputs
+/// the MT floor already denies the speedup to. Keeping static means small
+/// references neither slow down nor change their archive bytes.
+///
+/// The floor itself is load-bearing and gates on the actual length — see
+/// [`bsc::MIN_MT_BLOCK_BYTES`]; a full backing block is 100 Mbase = 25 MB
+/// packed, comfortably above it.
+fn compress_backing_block(block: &[u8]) -> Result<Vec<u8>> {
+    if block.len() >= bsc::MIN_MT_BLOCK_BYTES {
+        bsc::compress_adaptive_mt_no_lzp(block)
+    } else {
+        bsc::compress(block)
+    }
+}
+
 /// Stream the 2-bit packed backing block-by-block from normalized reference
 /// intervals into `w`. Holds ~one block at a time.
 ///
@@ -800,6 +816,7 @@ pub fn stream_packed_backing(
 
     let mut iter = FlatRefIter::new(refs, imap);
     let mut bases_remaining = total_bases as usize;
+    let timing = std::env::var_os("QZ_REF_TIMING").is_some();
     while bases_remaining > 0 {
         let block_base_count = block_bases.min(bases_remaining);
         // Pack block_base_count bases into 2-bit bytes.
@@ -816,7 +833,15 @@ pub fn stream_packed_backing(
             };
             packed[i / 4] |= code << (2 * (i % 4));
         }
-        let comp = bsc::compress(&packed)?;
+        let comp = compress_backing_block(&packed)?;
+        if timing {
+            eprintln!(
+                "[QZ_REF_TIMING] backing block: bases={block_base_count} packed={} MiB codec={} -> {} B",
+                packed.len() / (1024 * 1024),
+                if packed.len() >= bsc::MIN_MT_BLOCK_BYTES { "adaptive_mt" } else { "static" },
+                comp.len()
+            );
+        }
         // Write the v4 block header into a small local buffer, then flush.
         let mut hdr_buf = Vec::with_capacity(12);
         bsc::write_block_frame_header(
@@ -1133,8 +1158,20 @@ pub fn write_intervalmap_blockstream(
 /// Parses each record as `[ref_id:varint][ref_start:varint][length:varint]`,
 /// rejecting records with trailing bytes, then validates via
 /// `IntervalMap::from_intervals` (ordering + no-overlap).
+/// Structural cap on interval count. An `IntervalMap` holds one interval per
+/// covered reference region; 2^24 is the same order as the refmeta contig cap and
+/// is far above any real reference, so it bounds a crafted stream without
+/// constraining a legitimate one.
+const MAX_INTERVALS: usize = 1 << 24;
+/// Each interval record is three varints, so 30 bytes is a hard per-record ceiling.
+const MAX_INTERVAL_RECORD_BYTES: usize = 30;
+
 pub fn read_intervalmap_blockstream(data: &[u8]) -> anyhow::Result<IntervalMap> {
-    let raw_records = read_record_block_stream(data)?;
+    let raw_records = read_record_block_stream(
+        data,
+        MAX_INTERVALS,
+        MAX_INTERVALS * MAX_INTERVAL_RECORD_BYTES,
+    )?;
     let mut intervals = Vec::with_capacity(raw_records.len());
     for (i, rec) in raw_records.iter().enumerate() {
         let mut off = 0usize;
@@ -1171,10 +1208,24 @@ pub fn read_intervalmap_blockstream(data: &[u8]) -> anyhow::Result<IntervalMap> 
 /// block, then extracts varint-length-prefixed records.  Validates:
 /// - each record's `[len]` stays in-bounds,
 /// - after parsing a block you consumed exactly its bytes,
-/// - the number of records parsed equals the block's declared `record_count`.
-pub fn read_record_block_stream(data: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
+/// - the number of records parsed equals the block's declared `record_count`,
+/// - the running record count and byte total stay within the caller's caps.
+///
+/// `max_records` and `max_total_bytes` bound the accumulation AS IT HAPPENS. Both
+/// callers decode whole-archive globals from untrusted bytes, and both used to
+/// apply their record cap only AFTER this function had already materialised every
+/// record: the per-block cap bounds one block at 64 MiB, but the block COUNT is
+/// limited only by the frame, so a small crafted stream could stack blocks into an
+/// unbounded `Vec<Vec<u8>>` and abort the process before any cap was consulted.
+/// A cap that runs after the allocation is not a cap.
+pub fn read_record_block_stream(
+    data: &[u8],
+    max_records: usize,
+    max_total_bytes: usize,
+) -> anyhow::Result<Vec<Vec<u8>>> {
     let block_payloads = block_streams::decode_block_payloads(data)?;
     let mut all_records: Vec<Vec<u8>> = Vec::new();
+    let mut total_bytes = 0usize;
 
     for (block_idx, (record_count, compressed)) in block_payloads.into_iter().enumerate() {
         let raw = bsc::decompress(&compressed)?;
@@ -1198,6 +1249,19 @@ pub fn read_record_block_stream(data: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
                         raw.len() - off
                     )
                 })?;
+            if all_records.len() == max_records {
+                anyhow::bail!(
+                    "record block {block_idx}: record count exceeds cap of {max_records} \
+                     (decompression bomb?)"
+                );
+            }
+            total_bytes = total_bytes.saturating_add(len);
+            if total_bytes > max_total_bytes {
+                anyhow::bail!(
+                    "record block {block_idx}: decoded records exceed cap of \
+                     {max_total_bytes} bytes (decompression bomb?)"
+                );
+            }
             all_records.push(raw[off..end].to_vec());
             off = end;
             parsed += 1;
@@ -1416,6 +1480,35 @@ mod packstore_tests {
 mod record_block_stream_tests {
     use super::*;
 
+    /// The record-count and byte caps must fire DURING accumulation.
+    ///
+    /// Both callers decode whole-archive globals from untrusted bytes and used to
+    /// apply their cap only AFTER every record had been materialised, so a stacked
+    /// block stream could abort the process before any cap was consulted. A cap that
+    /// runs after the allocation is not a cap.
+    #[test]
+    fn record_block_stream_caps_bound_the_accumulation() {
+        let recs: Vec<Vec<u8>> = (0..64u8).map(|i| vec![i; 100]).collect();
+        let mut out = Vec::new();
+        write_record_block_stream(&mut out, recs.iter().map(|v| v.as_slice()), 1 << 20).unwrap();
+
+        assert_eq!(
+            read_record_block_stream(&out, usize::MAX, usize::MAX).unwrap(),
+            recs
+        );
+        let err = read_record_block_stream(&out, recs.len() - 1, usize::MAX).unwrap_err();
+        assert!(
+            err.to_string().contains("record count exceeds cap"),
+            "expected a record-count cap error, got: {err}"
+        );
+        let total: usize = recs.iter().map(|r| r.len()).sum();
+        let err = read_record_block_stream(&out, usize::MAX, total - 1).unwrap_err();
+        assert!(
+            err.to_string().contains("exceed cap"),
+            "expected a byte cap error, got: {err}"
+        );
+    }
+
     #[test]
     fn record_block_stream_roundtrips_and_counts_sum() {
         let recs: Vec<Vec<u8>> = (0..5u8).map(|i| vec![i; 10]).collect();
@@ -1423,7 +1516,7 @@ mod record_block_stream_tests {
         let total =
             write_record_block_stream(&mut out, recs.iter().map(|v| v.as_slice()), 16).unwrap();
         assert_eq!(total, 5);
-        let got = read_record_block_stream(&out).unwrap();
+        let got = read_record_block_stream(&out, usize::MAX, usize::MAX).unwrap();
         assert_eq!(got, recs);
     }
 
@@ -1434,7 +1527,7 @@ mod record_block_stream_tests {
         let total =
             write_record_block_stream(&mut out, recs.iter().map(|v| v.as_slice()), 16).unwrap();
         assert_eq!(total, 1);
-        assert_eq!(read_record_block_stream(&out).unwrap(), recs);
+        assert_eq!(read_record_block_stream(&out, usize::MAX, usize::MAX).unwrap(), recs);
     }
 
     /// Hostile input: a block whose first record's length varint decodes to
@@ -1451,7 +1544,7 @@ mod record_block_stream_tests {
         let comp = bsc::compress(&raw).unwrap();
         let mut data = Vec::new();
         write_block_stream(&mut data, &[(1u32, comp)]);
-        let err = read_record_block_stream(&data).unwrap_err();
+        let err = read_record_block_stream(&data, usize::MAX, usize::MAX).unwrap_err();
         assert!(
             err.to_string().contains("out of bounds"),
             "expected clean rejection, got: {err}"
@@ -1887,5 +1980,83 @@ mod streaming_backing_tests {
         assert!(stream_packed_backing(&mut packed, &refs, &imap, 8).is_err());
         let mut nbm = Vec::new();
         assert!(stream_nbitmap(&mut nbm, &refs, &imap, 8).is_err());
+    }
+}
+
+#[cfg(test)]
+mod backing_block_codec_tests {
+    use super::*;
+
+    /// Stand-in for 2-bit-packed DNA: novel codes interleaved with copies of
+    /// earlier stretches, so the block is COMPRESSIBLE the way real packed DNA
+    /// is (real chr20 packs 16.1 MB -> 13.8 MB, ~0.86).
+    ///
+    /// This matters: truly random bytes are incompressible, and on those the
+    /// static and adaptive coders emit byte-identical output, which would make
+    /// every codec assertion below pass vacuously.
+    fn packed_like(n: usize) -> Vec<u8> {
+        let mut v: Vec<u8> = Vec::with_capacity(n + 4096);
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        while v.len() < n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if v.len() > 8192 && x & 0x3 != 0 {
+                let src = (x as usize >> 8) % (v.len() - 4096);
+                let len = 512 + (x as usize & 0x7FF);
+                let end = (src + len).min(v.len());
+                let seg = v[src..end].to_vec();
+                v.extend_from_slice(&seg);
+            } else {
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        v.truncate(n);
+        v
+    }
+
+    /// The backing block's codec is chosen by the block's ACTUAL size.
+    ///
+    /// Above `MIN_MT_BLOCK_BYTES` we take libbsc's multithreaded adaptive coder
+    /// (measured on real packed chr20: 3.1x faster AND 0.595% smaller than
+    /// static). Below it we must keep the static coder byte-for-byte, because
+    /// single-threaded adaptive is ~37% SLOWER — a small block would pay a speed
+    /// regression on exactly the inputs the MT floor already excludes.
+    #[test]
+    fn backing_block_codec_is_mt_above_the_floor_and_static_below() {
+        let big = packed_like(bsc::MIN_MT_BLOCK_BYTES);
+        // Guard against the failure mode that the coders only differ on
+        // compressible input: if this data were incompressible the asserts
+        // below would compare two copies of the same stored block.
+        let static_big = bsc::compress(&big).unwrap();
+        assert!(
+            static_big.len() < big.len() * 9 / 10,
+            "test data must be compressible ({} -> {}) or the codec comparison is vacuous",
+            big.len(),
+            static_big.len()
+        );
+
+        let small = packed_like(1024 * 1024);
+        assert!(
+            compress_backing_block(&small).unwrap() == bsc::compress(&small).unwrap(),
+            "below the floor the backing block must keep the static coder"
+        );
+
+        let got = compress_backing_block(&big).unwrap();
+        assert!(
+            got == bsc::compress_adaptive_mt_no_lzp(&big).unwrap(),
+            "at/above the floor the backing block must use the MT adaptive coder"
+        );
+        // Without this the assert above could pass vacuously if both coders
+        // happened to emit the same bytes: prove the gate actually changed one.
+        assert!(
+            got != static_big,
+            "MT output must differ from static, else the test proves nothing"
+        );
+
+        for (name, blk) in [("small", &small), ("big", &big)] {
+            let comp = compress_backing_block(blk).unwrap();
+            assert!(&bsc::decompress(&comp).unwrap() == blk, "{name} did not round-trip");
+        }
     }
 }

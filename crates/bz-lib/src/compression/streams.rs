@@ -1,6 +1,7 @@
 use crate::cli::QualityReduction;
 use crate::compression::md_codec;
 use crate::io::bam::{RawBamRecord, pack_nibbles};
+use crate::limits::MAX_REF_SPAN;
 use anyhow::Result;
 use std::collections::HashMap;
 
@@ -387,7 +388,10 @@ impl ChunkConsensus {
     /// Reads on the same chromosome that are separated by more than GAP_THRESHOLD
     /// reference bases get separate consensus segments, avoiding huge sparse arrays
     /// for chromosomes with only a few scattered reads (e.g. supplementary alignments).
-    pub fn build(records: &[RawBamRecord], reduction: Option<&QualityReduction>) -> Self {
+    pub fn build(
+        records: &[RawBamRecord],
+        reduction: Option<&QualityReduction>,
+    ) -> Result<Self> {
         // For each ref_id: an ordered list of (start_pos, Vec<BaseCounts>) sub-segments.
         const GAP_THRESHOLD: i32 = 50_000;
         let mut accum: HashMap<i32, Vec<(i32, Vec<BaseCounts>)>> = HashMap::new();
@@ -410,17 +414,22 @@ impl ChunkConsensus {
             // The `resize_with` below extends `entry.1` to `ref_pos - start`, so a
             // crafted/corrupt CIGAR with huge D/N ops can drive a process-aborting
             // multi-GB allocation (this runs on a worker thread whose join recovers only
-            // unwinding panics, not abort — the same hazard decode guards with
-            // `MAX_REF_SPAN`). No real linear alignment spans this far; skip such a read's
-            // consensus contribution. Its bases are still encoded losslessly downstream
-            // (an absent consensus segment XORs to the raw base — see the seq encoder).
-            const MAX_CONSENSUS_REF_SPAN: i64 = 64 * 1024 * 1024;
+            // unwinding panics, not abort — the same hazard `md_codec::recover_ref` and
+            // decode's `regen_aux` guard). No real linear alignment spans this far; skip
+            // such a read's consensus contribution. Its bases are still encoded losslessly
+            // downstream (an absent consensus segment XORs to the raw base — see the seq
+            // encoder). The threshold is the ONE shared cap, so this side can never accept
+            // a span the other two refuse — see `limits::MAX_REF_SPAN`.
             let ref_span: i64 = cigar_ops
                 .iter()
                 .filter(|(op, _)| consumes_reference(*op))
                 .map(|(_, len)| *len as i64)
                 .sum();
-            if ref_span > MAX_CONSENSUS_REF_SPAN {
+            // `ref_span` is accumulated in i64 (CIGAR lengths are u32, up to 65535 ops),
+            // so the shared usize cap is cast here rather than duplicated as an i64
+            // constant. The cast is lossless: `MAX_REF_SPAN <= i32::MAX` (asserted in
+            // `limits`), far inside i64.
+            if ref_span > MAX_REF_SPAN as i64 {
                 continue;
             }
 
@@ -441,8 +450,27 @@ impl ChunkConsensus {
             let entry = sub_segs.last_mut().unwrap();
 
             // Handle rare case where this read starts before segment start.
+            //
+            // BOUNDED. In a coordinate-sorted BAM positions are non-decreasing, so this
+            // is a small correction at worst. An unbounded prepend allocates one
+            // `BaseCounts` (32 bytes) per skipped position, so a read jumping back a few
+            // hundred Mbp asks for gigabytes before anything else notices. That was
+            // reachable in practice: a stray non-UTF-8 byte in the header used to hide a
+            // `SO:queryname` declaration (see `parse_sort_order`), letting an unsorted
+            // BAM through with only a warning.
+            //
+            // Beyond `GAP_THRESHOLD` the input is not coordinate-sorted, which bz
+            // requires. Refuse it by name rather than try to allocate for it.
             if pos < entry.0 {
                 let prepend = (entry.0 - pos) as usize;
+                if prepend > GAP_THRESHOLD as usize {
+                    anyhow::bail!(
+                        "record at ref {ref_id} pos {pos} starts {prepend} bases BEFORE the \
+                         current consensus segment ({}) — the input is not coordinate-sorted. \
+                         Sort it first with: samtools sort",
+                        entry.0
+                    );
+                }
                 let mut new_counts = vec![BaseCounts::new(); prepend];
                 new_counts.append(&mut entry.1);
                 entry.1 = new_counts;
@@ -516,7 +544,7 @@ impl ChunkConsensus {
             index.insert(ref_id, seg_indices);
         }
 
-        Self { segments, index }
+        Ok(Self { segments, index })
     }
 
     /// Get consensus nibble at (ref_id, ref_pos). Returns 0 if not covered.
@@ -738,14 +766,14 @@ pub struct StreamsResult {
 pub fn records_to_streams(
     records: &[RawBamRecord],
     reduction: Option<&QualityReduction>,
-) -> StreamsResult {
+) -> Result<StreamsResult> {
     use rayon::prelude::*;
 
     let n = records.len();
 
     // Pass 1: build consensus (whole chunk). When `reduction` is set, the
     // consensus also carries a per-position quality-keep mask.
-    let consensus = ChunkConsensus::build(records, reduction);
+    let consensus = ChunkConsensus::build(records, reduction)?;
     let consensus_bytes = consensus.serialize();
 
     // Mate map (deterministic; rebuilt identically on decode from names+flags).
@@ -755,28 +783,174 @@ pub fn records_to_streams(
 
     // Pass 2: extract fields + delta-encode sequences, in parallel over ranges.
     let ranges = split_record_ranges(n);
-    let parts: Vec<RangeStreams> = ranges
-        .par_iter()
-        .map(|&(start, end)| build_streams_range(records, start, end, &mate, &consensus, reduction))
-        .collect();
+    let build = |poison: MdPoison| -> Vec<RangeStreams> {
+        ranges
+            .par_iter()
+            .map(|&(start, end)| {
+                build_streams_range(records, start, end, &mate, &consensus, reduction, poison)
+            })
+            .collect()
+    };
 
-    assemble_streams(consensus_bytes, n, parts)
+    let empty = std::collections::HashSet::new();
+    let mut parts = build(MdPoison::At(&empty));
+
+    // Cross-range MD conflicts. Each range's guard only sees its OWN committed bases, so
+    // two reads at the same position with inconsistent MD land in different ranges, are
+    // both stripped, and `assemble_streams` keeps only the last one's exception —
+    // regenerating a wrong MD for the other and failing the chunk's content CRC on
+    // decode, after compress already exited 0.
+    //
+    // Merge the ranges' maps and collect every position they disagree on, then rebuild
+    // with those poisoned so any read touching one keeps MD verbatim. The rebuild is
+    // still fully parallel, and it is skipped entirely in the overwhelmingly common case
+    // where no range disagrees — a normal single-reference BAM never gets here.
+    //
+    // ONE rebuild does not converge, and trusting it shipped unreadable archives.
+    // Poisoning a position keeps a read verbatim, which WITHDRAWS that read's bases from
+    // its range's committed map; a later read that the withdrawn one used to block is
+    // then newly strippable, and can expose a disagreement invisible in the pass before.
+    // `md_codec::recover_ref` supplies `N` for CIGAR reference skips, so plain spliced
+    // alignments with mutually consistent MD tags reach this — it does not need
+    // contradictory input. So re-check after every rebuild and stop only at a fixed
+    // point.
+    //
+    // Termination: the guard rejects a poisoned position before anything is committed
+    // there, so a poisoned position can never appear in any `md_committed` and can never
+    // be reported twice. Every round therefore poisons at least one NEW position, and
+    // the positions covered by a chunk are finite.
+    //
+    // The cap is not there for termination — it bounds WORK. A file whose conflicts are
+    // discovered one position at a time would otherwise force one full parallel rebuild
+    // per position. Hitting the cap falls back to keeping every MD verbatim, which is
+    // always correct (it is what the codec did before MD stripping existed) and costs
+    // ratio, not fidelity.
+    let mut poison = cross_range_md_conflicts(&parts);
+    if !poison.is_empty() {
+        for round in 0..MD_POISON_MAX_ROUNDS {
+            parts = build(MdPoison::At(&poison));
+            let fresh = cross_range_md_conflicts(&parts);
+            if fresh.is_empty() {
+                break;
+            }
+            if round + 1 == MD_POISON_MAX_ROUNDS {
+                parts = build(MdPoison::Everywhere);
+                break;
+            }
+            poison.extend(fresh);
+        }
+    }
+
+    Ok(assemble_streams(consensus_bytes, n, parts))
 }
 
 /// Populate the raw quality stream (per record: varint l_seq + Phred bytes) for
-/// the BSC fallback path, in record order. Built lazily — only chunks with
-/// unavailable (0xFF) quality use the fallback, and those bytes can't be
-/// recovered from `qualities_ascii` (0xFF is masked there), so this reads the
-/// originals from the records. Normal chunks use the fqzcomp path and leave the
-/// stream empty (slot 13 is replaced by the fqzcomp blob).
-pub fn populate_qual_stream(streams: &mut BamStreams, records: &[RawBamRecord]) {
+/// the BSC quality path, in record order. Normal chunks use the fqzcomp path and
+/// leave the stream empty (slot 13 is replaced by the fqzcomp blob).
+///
+/// TWO things route a chunk here, and they need different quality bytes:
+///
+/// 1. **Unavailable (0xFF) quality** — those bytes cannot be recovered from
+///    `qualities_ascii` (0xFF is masked there), so the originals must come from
+///    the records. Quality reduction is skipped for such chunks, so the content
+///    CRC covers the ORIGINAL quality and the originals are also what decode must
+///    reconstruct. Pass `reduced_ascii = None`.
+///
+/// 2. **`quality_compressor = 1`** — the BSC codec was chosen for ordinary
+///    chunks. If quality reduction is active, the content CRC is computed over the
+///    REDUCED quality, so this stream must carry the reduced bytes too. Passing
+///    the originals here writes an archive that fails its own decode with a
+///    content-CRC mismatch. Pass `reduced_ascii = Some(..)`.
+///
+/// Case 2 used to be missed because this function only ever read the records --
+/// the old doc comment claimed the fallback was 0xFF-only, which stopped being
+/// true once `quality_compressor` could select BSC.
+pub fn populate_qual_stream(
+    streams: &mut BamStreams,
+    records: &[RawBamRecord],
+    reduced_ascii: Option<&[Vec<u8>]>,
+) {
     let total: usize = records.iter().map(|r| r.qual_bytes().len() + 5).sum();
     streams.qual.clear();
     streams.qual.reserve(total);
-    for rec in records {
+    for (i, rec) in records.iter().enumerate() {
         write_varint(&mut streams.qual, rec.l_seq() as usize);
-        streams.qual.extend_from_slice(rec.qual_bytes());
+        match reduced_ascii {
+            Some(ascii) => {
+                // The varint above commits decode to reading exactly l_seq bytes,
+                // so a length disagreement here would desync the whole stream.
+                // Fail loudly rather than write a corrupt archive.
+                assert_eq!(
+                    ascii[i].len(),
+                    rec.qual_bytes().len(),
+                    "reduced quality length differs from the record's l_seq at record {i}"
+                );
+                // Phred+33 ascii back to raw BAM Phred. `wrapping_sub` mirrors
+                // decode's `ascii_qual_to_bam` and the content-CRC computation in
+                // `compress_one_chunk` exactly, so the three cannot drift apart.
+                streams.qual.extend(ascii[i].iter().map(|&a| a.wrapping_sub(33)));
+            }
+            None => streams.qual.extend_from_slice(rec.qual_bytes()),
+        }
     }
+}
+
+/// Reference positions where two ranges committed DIFFERENT bases while stripping MD.
+///
+/// Agreement is the normal case (every read over a position recovers the same reference
+/// base), so this returns empty for any ordinary BAM and the caller skips the rebuild.
+/// It is symmetric and order-independent, which keeps the encode deterministic
+/// regardless of how rayon schedules the ranges.
+/// How many times [`records_to_streams`] will rebuild chasing cross-range MD
+/// conflicts before it gives up on stripping MD at all for the chunk.
+///
+/// Convergence does not depend on this — see the comment at the loop. It caps the
+/// WORK an adversarial file can demand: without it, conflicts discovered one
+/// position at a time cost one full parallel rebuild each.
+const MD_POISON_MAX_ROUNDS: usize = 4;
+
+/// Which reference positions must keep their MD tag verbatim.
+///
+/// A read is stripped only if the decoder can regenerate its MD from the shared
+/// exception map. Where two reads disagree about a reference base, that map cannot
+/// satisfy both, so every read touching the disputed position keeps MD verbatim.
+#[derive(Clone, Copy)]
+enum MdPoison<'a> {
+    /// Block only these positions. The normal case; the set is empty on the first pass.
+    At(&'a std::collections::HashSet<(i32, i32)>),
+    /// Block everything: no read commits a reference base, so no two reads can
+    /// disagree. The always-correct fallback — it costs ratio and nothing else.
+    Everywhere,
+}
+
+impl MdPoison<'_> {
+    fn blocks(self, key: (i32, i32)) -> bool {
+        match self {
+            MdPoison::At(set) => set.contains(&key),
+            MdPoison::Everywhere => true,
+        }
+    }
+}
+
+fn cross_range_md_conflicts(
+    parts: &[RangeStreams],
+) -> std::collections::HashSet<(i32, i32)> {
+    let mut seen: std::collections::HashMap<(i32, i32), u8> = std::collections::HashMap::new();
+    let mut poison = std::collections::HashSet::new();
+    for part in parts {
+        for (&k, &v) in &part.md_committed {
+            match seen.get(&k) {
+                Some(&prev) if prev != v => {
+                    poison.insert(k);
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(k, v);
+                }
+            }
+        }
+    }
+    poison
 }
 
 /// Split `n` records into contiguous ranges with 8-aligned starts (required so
@@ -807,12 +981,23 @@ struct RangeStreams {
     strands: Vec<bool>,
     has_unavailable_quality: bool,
     md_exceptions: std::collections::BTreeMap<(i32, i32), u8>,
+    /// Reference bases this range committed while stripping MD tags, so the caller can
+    /// detect positions where two RANGES disagree. The in-range guard cannot see that:
+    /// each range keeps its own map, so two conflicting reads that land in different
+    /// ranges are both stripped and `assemble_streams` merges them last-range-wins,
+    /// regenerating a wrong MD for one of them.
+    md_committed: std::collections::HashMap<(i32, i32), u8>,
 }
 
 /// Build range-local streams for `records[start..end]`. `start` must be a
 /// multiple of 8. The per-record logic is identical to a serial scan; the only
 /// range-awareness is the delta seed (`records[start-1]`) and local bit-packed
 /// indexing (`li = rec_i - start`, valid because `start % 8 == 0`).
+///
+/// `poison` holds reference positions a previous pass found two RANGES disagreeing on;
+/// a read touching one keeps its MD verbatim, exactly as if it had conflicted in-range.
+/// Empty on the first pass.
+#[allow(clippy::too_many_arguments)]
 fn build_streams_range(
     records: &[RawBamRecord],
     start: usize,
@@ -820,6 +1005,7 @@ fn build_streams_range(
     mate: &[u32],
     consensus: &ChunkConsensus,
     reduction: Option<&QualityReduction>,
+    poison: MdPoison<'_>,
 ) -> RangeStreams {
     let range_len = end - start;
 
@@ -858,6 +1044,16 @@ fn build_streams_range(
     // MD derivation: accumulate (ref_id,pos)->ref base where ref != consensus.
     let mut md_exceptions: std::collections::BTreeMap<(i32, i32), u8> =
         std::collections::BTreeMap::new();
+    // Every reference base a STRIPPED read commits at each position (whether it
+    // equals consensus or is written as an exception). A later read is only stripped
+    // if it agrees with what is already committed here — otherwise stripping it would
+    // change the reconstructed reference for the earlier read (or vice versa),
+    // yielding an undecodable archive. For a normal single-reference BAM every read
+    // recovers the same reference base, so this never fires and behavior is
+    // unchanged; it only diverges on inconsistent-MD input (e.g. references merged
+    // from different builds). Bounded by the range's covered reference span.
+    let mut md_committed: std::collections::HashMap<(i32, i32), u8> =
+        std::collections::HashMap::new();
 
     // Delta seed: previous record's absolute ref_id/pos (0/0 for the first record).
     let mut prev_ref_id: i32 = if start == 0 {
@@ -1006,19 +1202,37 @@ fn build_streams_range(
                 // make the archive fail its content-CRC at decompress
                 // (undecodable), so keep MD verbatim in that case instead.
                 let derivable = md_codec::recover_ref(&cigar_ops, &st.value, ascii)
-                    .filter(|rb| md_codec::regen_md(&cigar_ops, rb, ascii) == st.value);
+                    .filter(|rb| {
+                        md_codec::regen_md(&cigar_ops, rb, ascii).as_deref() == Some(&st.value[..])
+                    });
                 if let Some(ref_bases) = derivable {
-                    for (k, &rb) in ref_bases.iter().enumerate() {
+                    // Conflict check: would stripping this read disagree with a
+                    // reference base an earlier stripped read already committed at any
+                    // shared position? If so, the shared exception map can't satisfy
+                    // both reads, so keep THIS read's MD (and thus NM) verbatim rather
+                    // than ship an archive that fails its own content-CRC on decode.
+                    let conflict = ref_bases.iter().enumerate().any(|(k, &rb)| {
                         let p = pos + k as i32;
-                        let cons = nibble_to_ascii(consensus_seg.map_or(0, |s| s.get(p)));
-                        if cons != rb {
-                            md_exceptions.insert((ref_id, p), rb);
+                        // Either an in-range disagreement, or a position a previous pass
+                        // found two RANGES disagreeing on. Both mean the shared exception
+                        // map cannot satisfy every stripped read, so keep MD verbatim.
+                        poison.blocks((ref_id, p))
+                            || matches!(md_committed.get(&(ref_id, p)), Some(&c) if c != rb)
+                    });
+                    if !conflict {
+                        for (k, &rb) in ref_bases.iter().enumerate() {
+                            let p = pos + k as i32;
+                            md_committed.insert((ref_id, p), rb);
+                            let cons = nibble_to_ascii(consensus_seg.map_or(0, |s| s.get(p)));
+                            if cons != rb {
+                                md_exceptions.insert((ref_id, p), rb);
+                            }
                         }
+                        streams.md_present[li / 8] |= 1 << (li % 8);
+                        write_varint(&mut streams.md_index, st.index as usize);
+                        cur_aux = std::borrow::Cow::Owned(st.aux);
+                        md_ref_bases = Some(ref_bases);
                     }
-                    streams.md_present[li / 8] |= 1 << (li % 8);
-                    write_varint(&mut streams.md_index, st.index as usize);
-                    cur_aux = std::borrow::Cow::Owned(st.aux);
-                    md_ref_bases = Some(ref_bases);
                 }
             }
             // MC = mate's CIGAR text
@@ -1148,6 +1362,7 @@ fn build_streams_range(
         strands,
         has_unavailable_quality,
         md_exceptions,
+        md_committed,
     }
 }
 
@@ -1205,6 +1420,7 @@ fn assemble_streams(consensus_bytes: Vec<u8>, n: usize, parts: Vec<RangeStreams>
             strands: pst,
             has_unavailable_quality: phu,
             md_exceptions: pex,
+            md_committed: _, // only used to detect cross-range conflicts, before assembly
         } = part;
         streams.ref_id.extend_from_slice(&ps.ref_id);
         streams.pos.extend_from_slice(&ps.pos);
@@ -1454,7 +1670,7 @@ mod tests {
         // alignment bases than the diff stream holds. Reconstruction must
         // return an error rather than index out of bounds and panic (these run
         // inside par_iter; under panic="abort" a panic kills the process).
-        let consensus = ChunkConsensus::build(&[], None);
+        let consensus = ChunkConsensus::build(&[], None).unwrap();
         let cigar = (4u32 << 4).to_le_bytes(); // one op: 4M
         let result = reconstruct_sequence_nibbles(&consensus, 0, 0, &cigar, 1, &[], &[], 4);
         assert!(result.is_err());
@@ -1466,7 +1682,7 @@ mod tests {
         // encoder emits no diff/extra nibbles for such a record, so decode must
         // reconstruct an empty sequence rather than over-reading the (empty)
         // diff stream and panicking.
-        let consensus = ChunkConsensus::build(&[], None);
+        let consensus = ChunkConsensus::build(&[], None).unwrap();
         let cigar = (4u32 << 4).to_le_bytes(); // 4M, but l_seq=0
         let result =
             reconstruct_sequence_nibbles(&consensus, 0, 0, &cigar, 1, &[], &[], 0).unwrap();

@@ -59,7 +59,7 @@ impl MateStager {
         let p = &self.plan;
         self.fh.clear(); self.fs.clear(); self.fq.clear(); self.frc.clear();
         crate::compression::frame_record(
-            rec, p.quality_mode, p.stream_quality_binning, p.skip_quality_in_stream,
+            rec, p.stream_quality_binning, p.skip_quality_in_stream,
             p.sequence_hints, p.rc_canon, p.const_seq_len, p.const_qual_len,
             false /* build_header_stream: paired headers always columnar, never BSC */,
             &mut self.fh, &mut self.fs, &mut self.fq, &mut self.frc,
@@ -140,6 +140,7 @@ impl ChunkStats {
 fn stage_pair(
     m1: &mut MateStager, m2: &mut MateStager, chunk_index: u32,
     a: &FastqRecord, b: &FastqRecord, stats: &mut ChunkStats, no_quality: bool,
+    layout: crate::io::TextLayout,
     job_tx: &SyncSender<CompressJob>,
 ) -> Result<()> {
     use crate::compression::decompress_impl::fastq_output_len;
@@ -150,11 +151,13 @@ fn stage_pair(
     stats.total_bases += (a.sequence.len() + b.sequence.len()) as u64;
     stats.original_size += (a.id.len() + a.sequence.len() + qa + 3) as u64;
     stats.original_size += (b.id.len() + b.sequence.len() + qb + 3) as u64;
-    // Per-mate decoded bytes: quality length is 0 under no_quality (the decoder emits an
-    // empty quality line), matching single-end's `decoded_qual_len`. Paired is never FASTA.
-    let (da, db) = if no_quality { (0, 0) } else { (qa, qb) };
-    stats.decoded[0] += fastq_output_len(false, a.id.len(), a.sequence.len(), da);
-    stats.decoded[1] += fastq_output_len(false, b.id.len(), b.sequence.len(), db);
+    // Per-mate decoded bytes. A no-quality archive is written as FASTA (two lines,
+    // no '+' and no quality line), so the size table must use the FASTA shape — the
+    // previous "quality length is 0" form still counted the '+' line and four
+    // terminators, over-sizing every seek offset. `fastq_output_len` ignores
+    // `qual_len` on its FASTA branch, so the raw lengths can be passed through.
+    stats.decoded[0] += fastq_output_len(no_quality, layout, a.id.len(), a.sequence.len(), qa, layout.nl().len());
+    stats.decoded[1] += fastq_output_len(no_quality, layout, b.id.len(), b.sequence.len(), qb, layout.nl().len());
     Ok(())
 }
 
@@ -198,6 +201,9 @@ pub(crate) fn run_paired_producer<R: std::io::BufRead>(
     target: usize,
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
+    // Copied out before `plan1` moves into the stager: both mates share ONE archive
+    // flag, and the caller has already checked R1 and R2 agree.
+    let layout = plan1.layout;
     let mut m1 = MateStager::new(1, plan1, qcodec1, target);
     let mut m2 = MateStager::new(2, plan2, qcodec2, target);
     let mut chunk_index: u32 = 0;
@@ -208,7 +214,7 @@ pub(crate) fn run_paired_producer<R: std::io::BufRead>(
     if first1.len() != first2.len() { bail!("unequal mate counts"); }
     for (a, b) in first1.iter().zip(first2.iter()) {
         if abort.load(Ordering::Relaxed) { return Ok(()); }
-        stage_pair(&mut m1, &mut m2, chunk_index, a, b, &mut stats, no_quality, job_tx)?;
+        stage_pair(&mut m1, &mut m2, chunk_index, a, b, &mut stats, no_quality, layout, job_tx)?;
         in_chunk += 1;
         if in_chunk as usize == chunk_records {
             close_paired_chunk(&mut m1, &mut m2, chunk_index, in_chunk, &stats, target, job_tx, manifest_tx)?;
@@ -224,7 +230,7 @@ pub(crate) fn run_paired_producer<R: std::io::BufRead>(
         let b = reader2.next()?;
         match (a, b) {
             (Some(x), Some(y)) => {
-                stage_pair(&mut m1, &mut m2, chunk_index, &x, &y, &mut stats, no_quality, job_tx)?;
+                stage_pair(&mut m1, &mut m2, chunk_index, &x, &y, &mut stats, no_quality, layout, job_tx)?;
                 in_chunk += 1;
                 if in_chunk as usize == chunk_records {
                     close_paired_chunk(&mut m1, &mut m2, chunk_index, in_chunk, &stats, target, job_tx, manifest_tx)?;
@@ -260,8 +266,8 @@ pub(crate) fn compress_paired_streaming(a: &CompressConfig) -> Result<()> {
         (a, b) if a != b => bail!("unequal mate counts"),
         _ => {}
     }
-    let (q1, qcodec1) = resolve_mate_quality(a, first1.len());
-    let (q2, qcodec2) = resolve_mate_quality(a, first2.len());
+    let (q1, qcodec1) = resolve_mate_quality(a, &first1);
+    let (q2, qcodec2) = resolve_mate_quality(a, &first2);
     let plan1 = crate::compression::stream_compress::paired_mate_plan(a, q1);
     let plan2 = crate::compression::stream_compress::paired_mate_plan(a, q2);
 
@@ -284,6 +290,12 @@ pub(crate) fn compress_paired_streaming_from_readers<R: std::io::BufRead>(
     plan1: ArchivePlan, plan2: ArchivePlan,
     qcodec1: u8, qcodec2: u8,
 ) -> Result<()> {
+    // Guard BOTH entry points, not just the whole-file one. `compress_paired_streaming`
+    // checks and then calls in here, but `range_compress::compress_byte_range_paired`
+    // (the NUMA shard worker) calls in here DIRECTLY — so `--no-quality --numa N` used
+    // to slip past and write an archive the decoder refuses, with exit 0. The check is
+    // pure, so running it twice on the whole-file path costs nothing.
+    super::reject_unsupported(a)?;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::sync_channel;
     use std::sync::{Arc, Mutex};
@@ -301,14 +313,24 @@ pub(crate) fn compress_paired_streaming_from_readers<R: std::io::BufRead>(
         let file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&a.output)?;
         Box::new(std::io::BufWriter::new(file))
     };
+    // ONE flag covers both mates, so they have to agree. `FastqReader` already
+    // refuses a single file that changes terminator; this is the cross-mate half of
+    // the same invariant, and it lives in `io` so reference-paired shares it — it
+    // used to be inlined here only, which is exactly why reference-paired lacked it.
+    let layout = crate::io::peek_paired_text_layout(&a.input[0], &a.input[1], false)?;
     let header_size = crate::compression::write_v5_archive_header(
         &mut output_file, 0 /* Raw */, crate::compression::columnar::QualityBinning::None,
         crate::cli::QualityCompressor::Bsc, crate::cli::HeaderCompressor::Columnar,
-        false, 0, 0, 1 /* archive_type = paired */)?;
+        // fasta: an archive with no quality stream IS a FASTA archive (same rule as
+        // single-end) — otherwise decode emits a 4-line record with an empty quality
+        // line, which qz's own reader rejects.
+        a.no_quality,
+        false, // paired rejects --fasta and --no-quality
+        0, 0, 1 /* archive_type = paired */, layout)?;
 
     let n_workers = std::env::var("QZ_COMPRESS_WORKERS").ok().and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n >= 1)
-        .unwrap_or_else(|| compress_worker_count(rayon::current_num_threads().max(1), target, false));
+        .unwrap_or_else(|| compress_worker_count(rayon::current_num_threads().max(1), target));
     let queue_depth = n_workers;
     let (job_tx, job_rx) = sync_channel::<CompressJob>(queue_depth);
     let (res_tx, res_rx) = sync_channel::<WorkerMsg>(queue_depth.max(1) * 2);
@@ -329,11 +351,35 @@ pub(crate) fn compress_paired_streaming_from_readers<R: std::io::BufRead>(
         });
         // Producer runs on THIS (main) thread, reading both files in lockstep. The mutable
         // reader borrows never cross a thread boundary, so they need not be Send/Sync.
+        // Stamp the terminator onto both plans: the plan is built from the first
+        // chunk's RECORDS, which no longer carry theirs, so it seeds LF.
+        let mut plan1 = plan1;
+        let mut plan2 = plan2;
+        plan1.layout = layout;
+        plan2.layout = layout;
         let prod = run_paired_producer(plan1, plan2, qcodec1, qcodec2, first1, first2,
             &mut reader1, &mut reader2, chunk_records, a.no_quality, &job_tx, &manifest_tx, &abort, target);
         if let Err(e) = &prod {
             abort.store(true, Ordering::Relaxed);
             let _ = manifest_tx.send(WorkerMsg::Err(e.to_string()));
+        }
+        // Each mate reports its OWN final terminator: R1 may end with a newline while
+        // R2 does not, and one value cannot describe that pair. No channel is needed
+        // from inside the producer — it borrows the readers, so they are still in hand
+        // here, already at EOF. Skipped on abort, where the writer returns on the Err
+        // above before building a footer.
+        if prod.is_ok() && !abort.load(Ordering::Relaxed) {
+            let nl_len = layout.nl().len() as u8;
+            for (mate, r) in [(0u8, &reader1), (1u8, &reader2)] {
+                let _ = manifest_tx.send(WorkerMsg::Eof {
+                    mate,
+                    // Paired input is FASTQ; FASTA has no mate pairing, so no wrap width.
+                    fasta_wrap_width: 0,
+                    fasta_max_line: 0,
+                    final_terminator_len: r.final_terminator_len(),
+                    nl_len,
+                });
+            }
         }
         drop(job_tx); drop(manifest_tx);
         let _done = writer.join().map_err(|_| anyhow::anyhow!("writer thread panicked"))??;

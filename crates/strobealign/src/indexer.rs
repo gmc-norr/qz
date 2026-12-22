@@ -217,7 +217,10 @@ fn make_randstrobes_parallel(
     let mut slices = vec![];
     {
         let mut slice = &mut randstrobes[..];
-        for &mid in randstrobe_counts.iter().take(references.len() - 1) {
+        // `saturating_sub`: a FASTA with zero contigs makes `len() - 1` underflow, which
+        // panics a debug build before any index is built. With no references there is
+        // nothing to split — the single trailing push below covers the whole (empty) slice.
+        for &mid in randstrobe_counts.iter().take(references.len().saturating_sub(1)) {
             let (left, right) = slice.split_at_mut(mid);
             slices.push(Arc::new(Mutex::new(left)));
             slice = right;
@@ -402,6 +405,18 @@ mod test {
         let bits = parameters.syncmer.pick_bits(&references);
         let (_index, stats) = make_index(&references, parameters, bits, 0.1, 1);
         assert!(stats.distinct_strobemers > 0);
+    }
+
+    /// A FASTA with NO contigs at all (distinct from one contig whose sequence is
+    /// empty, covered below). `make_randstrobes_parallel` computed
+    /// `references.len() - 1`, which underflows on an empty slice: a debug build
+    /// panics with "attempt to subtract with overflow" before any index is built.
+    #[test]
+    fn test_index_zero_contigs() {
+        let references: Vec<RefSequence> = vec![];
+        let parameters = SeedingParameters::new(150);
+        let (_index, stats) = make_index(&references, parameters, 8, 0.1, 1);
+        assert_eq!(stats.distinct_strobemers, 0);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Order-drop (cluster-reorder) compression mode — archive_type = 3. See
-//! docs/superpowers/specs/2026-06-21-order-drop-cluster-mode-design.md.
+//! Order-drop (cluster-reorder) compression mode — archive_type = 3 (single-end) or
+//! 5 (paired). See docs/superpowers/specs/2026-06-21-order-drop-cluster-mode-design.md.
 pub(crate) mod checksum;
 pub(crate) mod decode;
 pub(crate) mod encode;

@@ -18,7 +18,8 @@ cuda = ["bz-lib/cuda"]
 [dependencies]
 bz-lib.workspace = true
 numa-core.workspace = true
-mimalloc = "0.1.50"
+# `no_thp`: see the note on this dependency in crates/qz-cli/Cargo.toml.
+mimalloc = { version = "0.1.50", features = ["no_thp"] }
 clap.workspace = true
 anyhow.workspace = true
 rayon.workspace = true

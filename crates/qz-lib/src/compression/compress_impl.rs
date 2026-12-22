@@ -133,7 +133,11 @@ pub(super) enum ChunkedMode {
         bsc_block_mb: usize,
         chunk_records: usize,
         quality_sub_block: usize,
-        compress_window: usize,
+        /// The most big blocks to compress at once: threads / 12, capped per level.
+        max_blocks: usize,
+        /// Bytes the modelled peak must stay inside. The count actually used is fitted
+        /// under it once the first chunk is read (`ultra::fit_blocks`).
+        memory_limit: u64,
     },
 }
 
@@ -160,8 +164,8 @@ pub(super) fn write_role_blocks<W: std::io::Write + ?Sized>(
     byte_cursor: &mut u64,
     directory: &mut Vec<crate::compression::chunk_directory::ChunkDirEntry>,
 ) -> Result<()> {
-    use crate::compression::BLOCK_PREFIX_SIZE;
-    let mut framing = Vec::with_capacity(BLOCK_PREFIX_SIZE);
+    use crate::compression::bsc::BLOCK_FRAME_HEADER_LEN;
+    let mut framing = Vec::with_capacity(BLOCK_FRAME_HEADER_LEN);
     for (record_count, block) in blocks {
         framing.clear();
         super::bsc::write_block_frame_header(&mut framing, block.len() as u32, *record_count, block);
@@ -231,7 +235,7 @@ use crate::compression::chunk_directory::StreamRole;
 use crate::compression::stream_compress::{
     ArchivePlan, BlockResult, ChunkManifest, CompletedSegment, CompressJob, HeaderColStager,
     JobOutput, OrderedBlockBuffer, QualStager, SeqQualHeaderStager, compress_job,
-    compress_worker_count, resolve_archive_plan,
+    resolve_archive_plan, worker_pool_size,
 };
 use std::sync::mpsc::SyncSender;
 
@@ -251,6 +255,28 @@ pub(crate) enum WorkerMsg {
     Manifest(ChunkManifest),
     Block(BlockResult),
     Segment(CompletedSegment),
+    /// Sent once per output after its reader hits EOF, carrying the one fact that is
+    /// only knowable there: how many terminator bytes the input's final line actually
+    /// had. The writer thread owns the footer and the decoded-size table, so this is
+    /// the only way the value can reach them.
+    ///
+    /// `mate` is 0-based (0 = single-end / R1, 1 = R2) — note `ChunkDirEntry.mate` is
+    /// 1-based for paired, so do not cross the two.
+    ///
+    /// Not sent on the abort path, where the producer returns early. That is safe
+    /// because every abort also sends `Err` first and the writer returns on the first
+    /// `Err` before building a footer.
+    Eof {
+        mate: u8,
+        final_terminator_len: u8,
+        /// FASTA wrap width for this input; 0 for FASTQ and for flat FASTA.
+        fasta_wrap_width: u16,
+        /// Longest FASTA sequence line for this input; 0 for FASTQ.
+        fasta_max_line: u32,
+        /// Full line-ending length, so the writer can shrink the last chunk's decoded
+        /// size by exactly what the formatter will not emit.
+        nl_len: u8,
+    },
     Err(String),
 }
 
@@ -277,22 +303,30 @@ fn validate_const_one(
     chunk_index: u32,
 ) -> Result<()> {
     if const_seq_len > 0 && rec.sequence.len() != const_seq_len {
-        anyhow::bail!(
-            "Constant sequence length mismatch: chunk 0 had {} but chunk {} has {} (or variable).",
+        return Err(crate::compression::ConstLengthViolation(format!(
+            "Constant sequence length mismatch: chunk 0 had {} but chunk {} has {}. \
+             Constant-length framing is committed from chunk 0, so a file that is \
+             uniform at the start and varies later is refused. Re-run with \
+             --config '{{\"const_lengths\": false}}' to frame every record explicitly.",
             const_seq_len,
             chunk_index,
             rec.sequence.len()
-        );
+        ))
+        .into());
     }
     if const_qual_len > 0 && !no_quality {
         let qlen = rec.quality.as_ref().map_or(0, |q| q.len());
         if qlen != const_qual_len {
-            anyhow::bail!(
-                "Constant quality length mismatch: chunk 0 had {} but chunk {} has {} (or variable).",
+            return Err(crate::compression::ConstLengthViolation(format!(
+                "Constant quality length mismatch: chunk 0 had {} but chunk {} has {}. \
+                 Constant-length framing is committed from chunk 0, so a file that is \
+                 uniform at the start and varies later is refused. Re-run with \
+                 --config '{{\"const_lengths\": false}}' to frame every record explicitly.",
                 const_qual_len,
                 chunk_index,
                 qlen
-            );
+            ))
+            .into());
         }
     }
     Ok(())
@@ -392,9 +426,21 @@ impl<'a> ProducerState<'a> {
             .map_err(|_| anyhow::anyhow!("compress workers exited"))
     }
 
+    /// `fasta_wrap` is the reader's LIVE `fasta_wrap_width()`, read at the call site
+    /// on the producer thread. It must NOT come from `p.layout`, which is frozen
+    /// before the producer streams (`:914`) and so is 0 for any file whose wrap width
+    /// is first seen after the pre-pulled first chunk.
+    ///
+    /// A record staged while the live width is still 0 is sized identically at 0 and
+    /// at the eventual width W: `observe_fasta_wrap` refuses any file where a
+    /// pre-width line exceeds W, so such a record always has `seq_len <= W` and
+    /// `fastq_output_len` yields `lines_before_last = 1` either way (0 for an empty
+    /// sequence, also width-independent). See
+    /// `a_pre_width_record_longer_than_the_later_width_is_refused` in `io/fastq.rs`.
     fn stage_one(
         &mut self,
         rec: &crate::io::FastqRecord,
+        fasta_wrap: u16,
         job_tx: &SyncSender<CompressJob>,
     ) -> Result<()> {
         let p = self.plan;
@@ -408,7 +454,6 @@ impl<'a> ProducerState<'a> {
         // that exactly — `p.no_quality` alone would leave quality in `fq` for fqz.
         crate::compression::frame_record(
             rec,
-            p.quality_mode,
             p.stream_quality_binning,
             p.skip_quality_in_stream,
             p.sequence_hints,
@@ -494,11 +539,24 @@ impl<'a> ProducerState<'a> {
         //    matching legacy read_chunk_records (mod.rs).
         let actual_qual_len = rec.quality.as_ref().map_or(0, |q| q.len());
         let decoded_qual_len = if p.no_quality { 0 } else { actual_qual_len };
+        // Size at the reader's LIVE wrap width, not the plan's frozen one. Everything
+        // else still comes from `p.layout`: the line ending, the `+`-line style and
+        // `headers_are_fastq`.
+        let sizing_layout = crate::io::TextLayout { fasta_wrap, ..p.layout };
         let add = crate::compression::decompress_impl::fastq_output_len(
-            p.fasta,
+            // MUST match the `fasta` bit written into the front header below — a
+            // no-quality archive is emitted as FASTA, and this table drives every
+            // seek offset. `fastq_output_len` ignores `qual_len` on that branch.
+            p.fasta || p.no_quality,
+            sizing_layout,
             rec.id.len(),
             rec.sequence.len(),
             decoded_qual_len,
+            // The FULL line ending, deliberately. The archive's final record emits a
+            // short terminator, and the writer subtracts that shortfall from the last
+            // chunk's row at `:1307-1317`. Charging the short one here would subtract
+            // it twice.
+            p.layout.nl().len(),
         );
         self.decoded_output_bytes = self
             .decoded_output_bytes
@@ -794,6 +852,14 @@ pub(crate) fn spawn_compress_workers<'scope, 'env: 'scope>(
     );
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The worker-pool size the last `run_streaming_compress` on this thread chose.
+    /// Test-only: the pool is sized on the calling thread, so a test reads back what its
+    /// own call used.
+    pub(super) static LAST_POOL_SIZE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn compress_chunked_streaming(args: &CompressConfig, mode: ChunkedMode) -> Result<()> {
     // Clamp to >= 1 so a library caller passing `chunk_records == 0` reads one record per
     // chunk instead of producing an empty first chunk and a misleading "Empty input file"
@@ -830,12 +896,35 @@ pub(super) fn run_streaming_compress<R: std::io::BufRead>(
     mut reader: crate::io::FastqReader<R>,
     validate_first_chunk: bool,
 ) -> Result<()> {
+    // A byte-range shard's reader starts MID-FILE with fresh wrap history, so it can
+    // stage a wrapped record before any width is established in ITS history and size
+    // it at width 0 while decode emits at the footer's width. `validate_first_chunk`
+    // is exactly the "I am a shard" flag: false from the whole-file path, true from
+    // `compress_byte_range`. qz-cli's NUMA driver already refuses to shard FASTA, but
+    // that is a policy check one crate away — this is the correctness check, at the
+    // one function that consumes the reader.
+    if validate_first_chunk && args.fasta {
+        anyhow::bail!(
+            "FASTA byte-range compress is not supported: a shard's reader starts \
+             mid-file with no wrap-width history, so its ChunkDecodedSizes rows \
+             would be sized at wrap width 0 while decode emits at the archive's \
+             real width. Compress FASTA without --numa."
+        );
+    }
+
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::sync_channel;
     use std::sync::{Arc, Mutex};
 
     let start_time = Instant::now();
+    // Both callers have already pulled `first_chunk` through this reader, so it has
+    // seen at least one terminated line unless the input is empty. Capture the
+    // terminator here, before `reader` moves into the producer thread. LF is the
+    // fallback for an input with no terminated line, where re-emission cannot differ.
+    let mut plan = plan;
+    plan.layout = reader.text_layout();
+    let layout = plan.layout;
     let chunk_size: usize = match mode {
         ChunkedMode::Ultra { chunk_records, .. } => chunk_records,
         ChunkedMode::Default => args.advanced.chunk_records,
@@ -859,12 +948,6 @@ pub(super) fn run_streaming_compress<R: std::io::BufRead>(
     // archive at the final path — the drop guard removes the temp on any early return.
     // Stdout bypasses this. Mirrors the decode side (decompress_impl).
     let is_stdout = crate::cli::is_stdio_path(&args.output);
-    struct TmpCleanup(std::path::PathBuf);
-    impl Drop for TmpCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
     let tmp_output = if is_stdout {
         None
     } else {
@@ -876,7 +959,9 @@ pub(super) fn run_streaming_compress<R: std::io::BufRead>(
         name.push(super::atomic_tmp_suffix());
         Some(args.output.with_file_name(name))
     };
-    let tmp_guard = tmp_output.as_ref().map(|p| TmpCleanup(p.clone()));
+    let tmp_guard = tmp_output
+        .as_ref()
+        .map(|p| crate::compression::TmpCleanup::new(p.clone()));
     let write_path = tmp_output.as_deref().unwrap_or(args.output.as_path());
 
     // Front header (byte-identical to legacy). `Send` writer handle so it can move into
@@ -893,45 +978,75 @@ pub(super) fn run_streaming_compress<R: std::io::BufRead>(
         plan.stream_quality_binning,
         plan.quality_compressor_used,
         plan.header_compressor,
-        plan.fasta,
+        // An archive with no quality stream IS a FASTA archive: emitting the 4-line
+        // FASTQ shape with an empty quality line produces a file qz's own reader
+        // rejects (it enforces seq.len() == qual.len()).
+        plan.fasta || plan.no_quality,
+        /*headers_are_fastq=*/ !plan.fasta && plan.no_quality,
         plan.const_seq_len,
         plan.const_qual_len,
         0, // archive_type: single-end
+        layout,
     )?;
 
     // Codecs now travel in the manifest segments (derived in `ProducerState::close_chunk`),
     // so the orchestrator no longer needs per-codec locals for the writer.
     let target = plan.bsc_block_mb * 1024 * 1024;
 
-    // ── Worker pool follows the thread setting (`-t`) — the user's parallelism / RAM
-    // dial — capped by a memory safety budget so a huge `-t` can't OOM. Peak RSS scales
-    // with the pool's working set (≈ workers × block × ~7 libsais workspace) and is
-    // constant in read count. Ultra runs ONE block at a time (big-block internal MT-BWT;
-    // concurrent forward-BWT blows up libsais memory). fqz quality blocks are larger than
-    // a BSC block but FEW (one per sub-chunk, ~1:5 with BSC blocks), so their raw hold is
-    // bounded by `queue_depth` and does not dominate RSS. `QZ_COMPRESS_WORKERS` overrides
-    // the count entirely (tuning/benchmarking). ──
-    let is_ultra = matches!(mode, ChunkedMode::Ultra { .. });
-    let n_workers = std::env::var("QZ_COMPRESS_WORKERS")
+    // ── Worker pool. `worker_pool_size` is the one place that decides its size:
+    //   - default mode follows the thread setting (`-t`), capped by a memory safety
+    //     budget; `QZ_COMPRESS_WORKERS` replaces the count (tuning/benchmarking);
+    //   - ultra uses the count fitted to the first chunk (`ultra::fit_blocks`),
+    //     and the override can only lower it.
+    // Peak RSS scales with the pool's working set (≈ workers × block × ~7 libsais
+    // workspace) and is constant in read count. fqz quality blocks are larger than a
+    // default BSC block but FEW (one per sub-chunk), so their raw hold is bounded by
+    // `queue_depth` and does not dominate RSS. ──
+    let env_workers = std::env::var("QZ_COMPRESS_WORKERS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n >= 1)
-        .unwrap_or_else(|| {
-            compress_worker_count(rayon::current_num_threads().max(1), target, is_ultra)
-        });
-    // Ultra MUST run one block at a time even when QZ_COMPRESS_WORKERS is set: ultra's
-    // big blocks parallelise internally via libbsc's MT-BWT, and running concurrent
-    // forward-BWTs blows up libsais memory (see finding_ultra_mt_bwt_big_blocks). The env
-    // override is a tuning dial for the default 25 MB-block path only.
-    let n_workers = if is_ultra { 1 } else { n_workers };
+        .filter(|&n| n >= 1);
+    let ultra_fit = super::ultra::fit_for_first_chunk(mode, &first_chunk);
+    if let Some(fit) = &ultra_fit {
+        fit.log();
+    }
+    let n_workers = worker_pool_size(
+        ultra_fit.map(|fit| fit.blocks),
+        env_workers,
+        rayon::current_num_threads().max(1),
+        target,
+    );
+    #[cfg(test)]
+    LAST_POOL_SIZE.with(|cell| cell.set(n_workers));
+    if let (Some(fit), Some(asked)) = (ultra_fit, env_workers) {
+        let fitted = fit.blocks;
+        if asked > fitted {
+            tracing::warn!(
+                "QZ_COMPRESS_WORKERS={asked} is above ultra's {fitted} big block(s) \
+                 at once for this run; the override can lower that count but not raise it. \
+                 Using {n_workers}."
+            );
+        } else if asked < fitted {
+            info!(
+                "QZ_COMPRESS_WORKERS={asked}: {n_workers} big block(s) at once instead of \
+                 {fitted}"
+            );
+        }
+    }
     // queue_depth == n_workers (≤ queue_depth queued + n_workers in-flight raw blocks).
     let queue_depth = n_workers;
     let (job_tx, job_rx) = sync_channel::<CompressJob>(queue_depth);
     let (res_tx, res_rx) = sync_channel::<WorkerMsg>(queue_depth.max(1) * 2);
     let job_rx = Arc::new(Mutex::new(job_rx));
     let abort = Arc::new(AtomicBool::new(false));
+    // The producer's error reaches the caller as a STRING (`WorkerMsg::Err` below), so
+    // its type is erased crossing the writer thread. `compress` must still be able to
+    // tell ONE error apart -- a constant-length framing violation, which it recovers
+    // from by restarting with framing off -- and it cannot do that by matching on a
+    // message. This flag carries that one bit across the boundary.
+    let const_len_violation = Arc::new(AtomicBool::new(false));
 
-    std::thread::scope(|scope| -> Result<()> {
+    let scope_res = std::thread::scope(|scope| -> Result<()> {
         // ── Workers: pull → compress → emit. On error: set abort + send Err + exit. ──
         // `&*abort` derefs the `Arc<AtomicBool>` to the `&AtomicBool` the pool borrows for
         // `'env`; the Arc itself is still owned here for the producer's own `abort` checks.
@@ -985,7 +1100,7 @@ pub(super) fn run_streaming_compress<R: std::io::BufRead>(
                         state.chunk_index,
                     )?;
                 }
-                state.stage_one(rec, &job_tx)?;
+                state.stage_one(rec, reader.fasta_wrap_width(), &job_tx)?;
                 state.maybe_close_chunk(chunk_size, &job_tx, &manifest_tx)?;
             }
             drop(first_chunk);
@@ -1000,7 +1115,7 @@ pub(super) fn run_streaming_compress<R: std::io::BufRead>(
                     plan.no_quality,
                     state.chunk_index,
                 )?;
-                state.stage_one(&rec, &job_tx)?;
+                state.stage_one(&rec, reader.fasta_wrap_width(), &job_tx)?;
                 state.maybe_close_chunk(chunk_size, &job_tx, &manifest_tx)?;
             }
             if !abort.load(Ordering::Relaxed) {
@@ -1010,7 +1125,25 @@ pub(super) fn run_streaming_compress<R: std::io::BufRead>(
         })();
         if let Err(e) = &prod_res {
             abort.store(true, Ordering::Relaxed);
+            if e.downcast_ref::<crate::compression::ConstLengthViolation>()
+                .is_some()
+            {
+                const_len_violation.store(true, Ordering::Relaxed);
+            }
             let _ = manifest_tx.send(WorkerMsg::Err(e.to_string())); // writer records the first error
+        }
+        // The EOF fact, which only this scope knows: the producer body ran on THIS
+        // thread, so `reader` is still in hand and has just consumed the whole input.
+        // Skipped when the run aborted — the writer has already taken the Err above and
+        // returns before it would build a footer, so no guess is ever written.
+        if prod_res.is_ok() && !abort.load(Ordering::Relaxed) {
+            let _ = manifest_tx.send(WorkerMsg::Eof {
+                mate: 0,
+                final_terminator_len: reader.final_terminator_len(),
+                fasta_wrap_width: reader.fasta_wrap_width(),
+                fasta_max_line: reader.fasta_max_line(),
+                nl_len: plan.layout.nl().len() as u8,
+            });
         }
         drop(job_tx); // workers drain remaining jobs and exit
         drop(manifest_tx); // last non-worker sender gone → res_rx closes after workers finish
@@ -1031,11 +1164,20 @@ pub(super) fn run_streaming_compress<R: std::io::BufRead>(
             start_time.elapsed(),
         );
         Ok(())
-    })?; // any producer/worker/writer error: tmp_guard drops here → temp removed
+    });
+    // Any producer/worker/writer error: tmp_guard drops → temp removed. Before
+    // propagating, re-attach `ConstLengthViolation` when the producer raised one, so
+    // `compress`'s retry sees a TYPE rather than having to parse the message text.
+    if let Err(e) = scope_res {
+        if const_len_violation.load(Ordering::Relaxed) {
+            return Err(crate::compression::ConstLengthViolation(e.to_string()).into());
+        }
+        return Err(e);
+    }
 
     // Success: disarm the cleanup guard and atomically publish the temp file.
     if let (Some(tmp), Some(guard)) = (tmp_output.as_ref(), tmp_guard) {
-        std::mem::forget(guard);
+        guard.disarm();
         if let Err(e) = std::fs::rename(tmp, &args.output) {
             let _ = std::fs::remove_file(tmp);
             anyhow::bail!("Failed to rename temp file to {:?}: {}", args.output, e);
@@ -1071,9 +1213,28 @@ pub(crate) fn write_ordered(
     let mut num_reads: u64 = 0;
     let mut original_size: u64 = 0;
     let mut total_bases: u64 = 0; // log-only; does NOT affect archive bytes
+    // Per-mate (0-based) `(final_terminator_len, nl_len)` from `WorkerMsg::Eof`.
+    let mut eof_terminator: [Option<(u8, u8)>; 2] = [None, None];
+    // FASTA wrap width, reported with EOF because only a full pass knows it.
+    let mut eof_fasta_wrap: u16 = 0;
+    // Longest FASTA sequence line, reported with EOF because only a full pass knows it.
+    let mut eof_fasta_max_line: u32 = 0;
 
     for msg in res_rx {
         match msg {
+            WorkerMsg::Eof {
+                mate,
+                final_terminator_len,
+                fasta_wrap_width,
+                fasta_max_line,
+                nl_len,
+            } => {
+                if let Some(slot) = eof_terminator.get_mut(mate as usize) {
+                    *slot = Some((final_terminator_len, nl_len));
+                }
+                eof_fasta_wrap = eof_fasta_wrap.max(fasta_wrap_width);
+                eof_fasta_max_line = eof_fasta_max_line.max(fasta_max_line);
+            }
             WorkerMsg::Manifest(m) => {
                 num_chunks = num_chunks.max(m.chunk_index + 1);
                 num_reads += m.records;
@@ -1168,6 +1329,23 @@ pub(crate) fn write_ordered(
     {
         let n_mates: u8 = if mode == CompressMode::Paired { 2 } else { 1 };
         debug_assert_eq!(decoded_sizes.len(), num_chunks as usize * n_mates as usize);
+        // The archive's FINAL record emits a short terminator, so the table has to say
+        // so: NUMA direct-write decode pre-sizes each region from this table and then
+        // demands `written == region` exactly. Charging the full line ending here while
+        // the formatter emits fewer bytes turns a one-byte bug into a hard decode
+        // failure. The last chunk's row is the last `n_mates` entries (row-major), and
+        // each mate carries its OWN shortfall — R1 may end terminated while R2 does not.
+        if num_chunks > 0 {
+            for mate in 0..n_mates as usize {
+                let Some((final_len, nl_len)) = eof_terminator[mate] else {
+                    continue;
+                };
+                let idx = (num_chunks as usize - 1) * n_mates as usize + mate;
+                if let Some(slot) = decoded_sizes.get_mut(idx) {
+                    *slot = slot.saturating_sub(nl_len.saturating_sub(final_len) as u64);
+                }
+            }
+        }
         // Debug-only test hook: undersize the last entry so direct-write decode exercises
         // the overrun → integrity → auto-fallback path (single and paired alike).
         #[cfg(debug_assertions)]
@@ -1176,21 +1354,79 @@ pub(crate) fn write_ordered(
         {
             *last = last.saturating_sub(1);
         }
-        let dsz = encode_decoded_sizes(n_mates, num_chunks, &decoded_sizes);
-        write_role_blocks(
-            &[(num_chunks, dsz)],
-            StreamRole::ChunkDecodedSizes,
-            0, // mate (global)
-            0, // codec (raw metadata)
-            GLOBAL_SENTINEL,
-            &mut output_file,
-            &mut cursor,
-            &mut dir,
-        )?;
+        // Debug-only test hook: move ONE byte from the last row to the previous one,
+        // leaving the total unchanged. This is the archive shape that an aggregate
+        // size check accepts and a per-chunk check must reject — the sibling hook
+        // above changes the sum, so it cannot produce it. Needs at least two chunks;
+        // a no-op otherwise.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("QZ_FAKE_ROW_SHUFFLE").is_some() && decoded_sizes.len() >= 2 {
+            let n = decoded_sizes.len();
+            if decoded_sizes[n - 1] > 0 {
+                decoded_sizes[n - 1] -= 1;
+                decoded_sizes[n - 2] += 1;
+            }
+        }
+        // Debug-only test hook: omit the ChunkDecodedSizes block entirely. Unlike the
+        // two hooks above, this yields a VALID archive — the block is optional and
+        // `validate_single_end_global_entries` never requires one. It exists because
+        // the encoder otherwise always writes the table, so the decoder's
+        // absence-is-legal branch has no reachable fixture and cannot be tested.
+        #[cfg(debug_assertions)]
+        let omit_size_table = std::env::var_os("QZ_FAKE_OMIT_SIZE_TABLE").is_some();
+        #[cfg(not(debug_assertions))]
+        let omit_size_table = false;
+        // Debug-only test hook: write the ChunkDecodedSizes block with an EMPTY payload,
+        // so the frame is exactly its 12-byte header and the footer records a present
+        // span that cannot hold a single row. This is the third distinct shape — the
+        // table is neither correct, nor absent, but PRESENT AND DEGENERATE — and it is
+        // the one the encoder can never produce on its own, so the decoder's
+        // short-frame bail has no other reachable fixture.
+        #[cfg(debug_assertions)]
+        let short_size_table = std::env::var_os("QZ_FAKE_SHORT_SIZE_TABLE").is_some();
+        #[cfg(not(debug_assertions))]
+        let short_size_table = false;
+        if !omit_size_table {
+            let dsz = if short_size_table {
+                Vec::new()
+            } else {
+                encode_decoded_sizes(n_mates, num_chunks, &decoded_sizes)
+            };
+            write_role_blocks(
+                &[(num_chunks, dsz)],
+                StreamRole::ChunkDecodedSizes,
+                0, // mate (global)
+                0, // codec (raw metadata)
+                GLOBAL_SENTINEL,
+                &mut output_file,
+                &mut cursor,
+                &mut dir,
+            )?;
+        }
     }
+
+    // A single-output archive writes the same value in both slots, so no consumer can
+    // read an uninitialised one. A missing report is a bug in a producer path, not a
+    // reason to guess: guessing writes a FALSE statement into the archive, which is the
+    // exact defect this field exists to fix.
+    let final_terminator_len: [u8; 2] = {
+        let m0 = eof_terminator[0]
+            .map(|(f, _)| f)
+            .ok_or_else(|| anyhow::anyhow!("producer did not report EOF terminator for mate 0"))?;
+        let m1 = match mode {
+            CompressMode::Paired => eof_terminator[1].map(|(f, _)| f).ok_or_else(|| {
+                anyhow::anyhow!("producer did not report EOF terminator for mate 1")
+            })?,
+            _ => m0,
+        };
+        [m0, m1]
+    };
 
     if mode == CompressMode::Paired {
         let directory = ChunkDirectory {
+            final_terminator_len,
+            fasta_wrap_width: eof_fasta_wrap,
+            fasta_max_line: eof_fasta_max_line,
             num_reads,
             num_chunks,
             entries: dir,
@@ -1210,6 +1446,9 @@ pub(crate) fn write_ordered(
     }
 
     let directory = ChunkDirectory {
+        final_terminator_len,
+        fasta_wrap_width: eof_fasta_wrap,
+        fasta_max_line: eof_fasta_max_line,
         num_reads,
         num_chunks,
         entries: dir,
@@ -1346,8 +1585,8 @@ pub(super) fn compress(args: &CompressConfig) -> Result<()> {
 
     // Ultra mode: level-based compression with auto-tuning
     if let Some(requested_level) = args.ultra {
-        let level = ultra::resolve_ultra_level(requested_level)?;
-        return ultra::compress_ultra(args, level);
+        let choice = ultra::resolve_ultra_level(requested_level, actual_threads)?;
+        return ultra::compress_ultra(args, choice);
     }
 
     // Single archive architecture: the unified chunked v5 pipeline handles every

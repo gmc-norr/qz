@@ -17,3 +17,4 @@ pub mod compress_driver;
 pub mod compress_gate;
 pub mod driver;
 pub mod splitter;
+pub mod verify_driver;

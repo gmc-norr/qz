@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 // ── v5 footer wire-format view (mode-agnostic; mirrors chunk_directory.rs) ──────
 const ENTRY_BYTES: usize = 31; // chunk_index(4)+role(1)+mate(1)+codec(1)+off(8)+len(8)+rc(8)
-const V5_LOCATOR_LEN: usize = 20;
-const V5_FOOTER_PREFIX: usize = 8 + 4 + 4; // num_reads + num_chunks + n_entries
+use qz_lib::compression::v5_layout::LOCATOR_LEN as V5_LOCATOR_LEN;
+use qz_lib::compression::v5_layout::FOOTER_PREFIX as V5_FOOTER_PREFIX;
 
 // Cluster StreamRole discriminants (chunk_directory.rs).
 const R_HEADERS: u8 = 0;
@@ -44,7 +44,7 @@ fn v5_footer_crc(footer: &[u8]) -> u32 {
 }
 fn v5_footer_span(bytes: &[u8]) -> (usize, usize) {
     let loc = bytes.len() - V5_LOCATOR_LEN;
-    assert_eq!(&bytes[loc + 12..], b"QZFOOTR1", "not a v5 archive");
+    assert_eq!(&bytes[loc + 12..], &qz_lib::compression::v5_layout::FOOTER_MAGIC, "not a v5 archive");
     let footer_len = u64::from_le_bytes(bytes[loc..loc + 8].try_into().unwrap()) as usize;
     (loc - footer_len, footer_len)
 }
@@ -271,4 +271,88 @@ fn cluster_hostile_payload_and_record_count() {
         b[e.abs + 23..e.abs + 31].copy_from_slice(&(rc + 1).to_le_bytes());
         v5_refresh_footer_crc(b);
     });
+}
+
+/// Tamper `bytes` with `f`, write it, run FAST verify, and return the full error
+/// chain as a string. Panics if the tampered archive is accepted.
+///
+/// `expect_reject` above only asserts `is_err()` — satisfied by ANY error, including
+/// one raised much later by a different guard. This returns the text so a test can
+/// assert WHICH guard fired.
+fn fast_verify_err(d: &Path, case: &str, bytes: &[u8], f: impl FnOnce(&mut Vec<u8>)) -> String {
+    let mut b = bytes.to_vec();
+    f(&mut b);
+    let archive = d.join(format!("msg_{case}.qz"));
+    std::fs::write(&archive, &b).unwrap();
+    let vc = qz_lib::cli::VerifyConfig {
+        input: archive,
+        working_dir: d.to_path_buf(),
+        num_threads: 1,
+        fast: true,
+    };
+    let err = qz_lib::compression::verify(&vc)
+        .err()
+        .unwrap_or_else(|| panic!("[{case}] fast verify ACCEPTED a tampered archive"));
+    format!("{err:#}")
+}
+
+/// The two cluster-specific frame errors `qz verify --fast` emits, pinned by exact
+/// wording so a refactor cannot reword them silently.
+///
+/// Both are cluster's own, not the shared `fast_verify_walk`'s: the walker's
+/// centralised bail reads `entry (chunk .., mate .., role ..) block record_count
+/// sum X != Y`, which is different text AND different semantics (a Σ over an
+/// entry's blocks, vs. this one frame's inline field). Asserting the walker's
+/// wording is ABSENT is what makes case (1) discriminate instead of passing on any
+/// error at all.
+///
+/// The `Headers` role is deliberate in both cases. `validate_cluster_directory`
+/// runs before the fast walk but never inspects a Headers entry's `record_count`
+/// (only `ClusteredSeq` counts are summed against `meta.nreads`) and never compares
+/// an entry's `length` to its frame, so nothing upstream of the walk can reject
+/// either tamper: these guards are live, not dominated by the pre-walk validator.
+/// Tampering `ClusteredSeq` instead would be caught by that validator and would
+/// test nothing here.
+#[test]
+fn cluster_fast_verify_frame_error_messages_are_pinned() {
+    let d = tempfile::tempdir().unwrap();
+    let (bytes, _) = valid_cluster_archive(d.path());
+    let v = fview(&bytes);
+    let e = find_role(&v, R_HEADERS);
+
+    // (1) Forge the footer entry's record_count so it disagrees with the frame's
+    //     inline record_count.
+    let rc = read_u64(&bytes, e.abs + 23);
+    let msg = fast_verify_err(d.path(), "rc_mismatch", &bytes, |b| {
+        b[e.abs + 23..e.abs + 31].copy_from_slice(&(rc + 1).to_le_bytes());
+        v5_refresh_footer_crc(b);
+    });
+    assert!(
+        msg.contains(&format!(
+            "cluster frame: inline record_count {rc} != footer entry record_count {}",
+            rc + 1
+        )),
+        "expected cluster's own inline-vs-footer wording, got: {msg}"
+    );
+    assert!(
+        !msg.contains("block record_count sum"),
+        "cluster's inline-vs-footer wording was replaced by the shared walker's \
+         rc-sum bail: {msg}"
+    );
+
+    // (2) Shrink the entry's length by one byte so the frame header's `block_len`
+    //     no longer matches the bytes that follow it. Shrinking (not growing) keeps
+    //     the span inside the payload region and non-overlapping, so
+    //     `validate_directory_spans` still accepts it and the frame parse is what
+    //     fails. The annotation names `entry.offset`, which the walker's own errors
+    //     never mention.
+    let len = read_u64(&bytes, e.abs + 15);
+    let msg = fast_verify_err(d.path(), "short_frame", &bytes, |b| {
+        b[e.abs + 15..e.abs + 23].copy_from_slice(&(len - 1).to_le_bytes());
+        v5_refresh_footer_crc(b);
+    });
+    assert!(
+        msg.contains(&format!("cluster frame at offset {}: ", e.offset)),
+        "expected cluster's offset-annotated frame-parse error, got: {msg}"
+    );
 }

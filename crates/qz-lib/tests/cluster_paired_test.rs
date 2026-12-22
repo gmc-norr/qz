@@ -7,6 +7,7 @@
 /// No pub(crate) cluster internals are called here — this compiles as a separate
 /// external test crate and can only see the public surface.
 use qz_lib::cli::{ClusterOptions, CompressConfig, DecompressConfig, VerifyConfig};
+use roundtrip_oracle::{Fidelity, assert_roundtrip};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -49,33 +50,19 @@ fn write_pair_fastq(r1: &Path, r2: &Path, n: usize, len: usize) {
     fs::write(r2, buf2.as_bytes()).unwrap();
 }
 
-/// Parse `path` as a FASTQ and return a SORTED multiset of (header, seq, qual) byte
-/// tuples. Sorting makes comparison order-independent (set-lossless). Because cluster
-/// has no byte-identical golden, this helper IS the safety net — so it parses
-/// STRICTLY: the file must be a whole number of well-formed 4-line records (`@`
-/// header, `+` separator, seq.len() == qual.len()), not a lenient line scan that
-/// would silently absorb a line-structure corruption.
-fn multiset(path: &Path) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    let data = fs::read(path).unwrap();
-    let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
-    if lines.last() == Some(&&b""[..]) {
-        lines.pop();
-    }
-    assert!(
-        lines.len().is_multiple_of(4),
-        "FASTQ {} is not a whole number of 4-line records ({} lines)",
-        path.display(),
-        lines.len()
+/// Assert one mate's cluster round-trip is set-lossless.
+///
+/// Cluster paired (`archive_type` 5) DROPS RECORD ORDER by design, so the shared oracle's
+/// `RecordMultiset` is the fidelity this mode is entitled to — and no more: every
+/// record must still come back byte-exact, quality and line terminators included.
+/// PAIRING is a separate promise, checked by `pairs_aligned` below.
+fn assert_set_lossless(context: &str, input: &Path, output: &Path) {
+    assert_roundtrip(
+        context,
+        Fidelity::RecordMultiset,
+        &fs::read(input).unwrap(),
+        &fs::read(output).unwrap(),
     );
-    let mut records = Vec::with_capacity(lines.len() / 4);
-    for rec in lines.chunks_exact(4) {
-        assert_eq!(rec[0].first(), Some(&b'@'), "record header must start with '@'");
-        assert_eq!(rec[2].first(), Some(&b'+'), "record separator must be '+'");
-        assert_eq!(rec[1].len(), rec[3].len(), "seq/qual length mismatch");
-        records.push((rec[0].to_vec(), rec[1].to_vec(), rec[3].to_vec()));
-    }
-    records.sort_unstable();
-    records
 }
 
 /// Check that read i of `o1` and read i of `o2` share their pair{N} token.
@@ -184,7 +171,7 @@ fn decompress_paired_to(
 ///
 /// Compresses the same R1/R2 pair twice (separate working dirs) and asserts:
 /// - byte-identical archives (determinism)
-/// - archive_type byte == 3 (cluster)
+/// - archive_type byte == 5 (paired cluster)
 /// - per-mate multiset preserved in each decompressed output
 /// - pairing intact: read i of R1-out and read i of R2-out share the same pair token
 /// - verify passes
@@ -208,10 +195,10 @@ fn paired_roundtrip_pairing_and_determinism() {
         "cluster paired archive must be byte-identical for identical input (determinism)"
     );
 
-    // Byte 3 must be archive_type 3 (cluster)
+    // Byte 3 must be archive_type 5 (paired cluster)
     assert_eq!(
-        bytes_a[3], 3,
-        "archive_type byte must be 3 for cluster archive"
+        bytes_a[3], 5,
+        "archive_type byte must be 5 for a PAIRED cluster archive"
     );
 
     // Decompress -> two outputs
@@ -220,16 +207,8 @@ fn paired_roundtrip_pairing_and_determinism() {
     let (o1, o2) = decompress_paired_to(&wdir_dec, &a, "o1.fastq", "o2.fastq");
 
     // Per-mate multiset round-trip
-    assert_eq!(
-        multiset(&r1),
-        multiset(&o1),
-        "R1 multiset must be preserved after paired cluster round-trip"
-    );
-    assert_eq!(
-        multiset(&r2),
-        multiset(&o2),
-        "R2 multiset must be preserved after paired cluster round-trip"
-    );
+    assert_set_lossless("qz cluster paired, R1", &r1, &o1);
+    assert_set_lossless("qz cluster paired, R2", &r2, &o2);
 
     // Pairing must be intact: read i of o1 and read i of o2 share the same pair token
     assert!(
@@ -293,8 +272,8 @@ fn paired_real_data_smoke() {
     fs::create_dir_all(&dec_wdir).unwrap();
     let (o1, o2) = decompress_paired_to(&dec_wdir, &a, "o1.fastq", "o2.fastq");
 
-    assert_eq!(multiset(&r1), multiset(&o1), "chr20 R1: set-lossless");
-    assert_eq!(multiset(&r2), multiset(&o2), "chr20 R2: set-lossless");
+    assert_set_lossless("qz cluster paired, chr20 R1", &r1, &o1);
+    assert_set_lossless("qz cluster paired, chr20 R2", &r2, &o2);
     assert!(pairs_aligned(&o1, &o2), "chr20: pairing intact");
 
     let vc = VerifyConfig {

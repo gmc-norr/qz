@@ -79,14 +79,23 @@ pub(super) fn decode_block_bounds(encoding_type: u8) -> (usize, usize) {
 // ── Verify support ──────────────────────────────────────────────────────
 
 /// Writer that computes CRC32 of all bytes written, without storing them.
+///
+/// Tracks its own `u64` byte count rather than reading it back from `flate2::Crc`:
+/// `Crc::amount()` returns a `u32` (`self.amt.wrapping_add(data.len() as u32)` on the
+/// flate2 side), which by flate2's own doc comment is "only accurate if the amount is
+/// lower than 2^32" — it silently wraps on any archive whose reconstructed size
+/// exceeds 4 GiB. `crc.sum()` (the checksum itself) is unaffected at any size; only
+/// the byte count wraps. Do not "simplify" this back to `crc.amount()`.
 struct HashWriter {
     crc: flate2::Crc,
+    bytes: u64,
 }
 
 impl HashWriter {
     fn new() -> Self {
         Self {
             crc: flate2::Crc::new(),
+            bytes: 0,
         }
     }
 
@@ -95,13 +104,14 @@ impl HashWriter {
     }
 
     fn total_bytes(&self) -> u64 {
-        self.crc.amount() as u64
+        self.bytes
     }
 }
 
 impl std::io::Write for HashWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.crc.update(buf);
+        self.bytes += buf.len() as u64;
         Ok(buf.len())
     }
 
@@ -161,13 +171,12 @@ fn require_streamable_v5(input: &std::path::Path) -> Result<()> {
     let mut probe = [0u8; super::V2_PREFIX_SIZE + super::V5_FIXED_BODY_SIZE + 8];
     let mut f = std::fs::File::open(input)?;
     let n = f.read(&mut probe)?;
-    if n < super::V2_PREFIX_SIZE
-        || super::read_archive_version(&probe[..n])? != super::ARCHIVE_VERSION_CHUNK_MAJOR
-    {
-        anyhow::bail!(
-            "v4/legacy archives are no longer supported — recompress with current qz \
-             (this build only reads v5 chunk-major archives)."
-        );
+    if n < super::V2_PREFIX_SIZE {
+        anyhow::bail!("archive header truncated ({n} bytes)");
+    }
+    let version = super::read_archive_version(&probe[..n])?;
+    if version != super::ARCHIVE_VERSION_CHUNK_MAJOR {
+        return Err(super::unsupported_version_error(version));
     }
     // Strict parse: validates header_size, rejects unknown flags, requires
     // the const tail when flagged.
@@ -217,12 +226,6 @@ pub(crate) fn decompress_streaming_bsc_dispatch(
 
     // Atomic output: stream to a sibling `.tmp` and rename on success (see the
     // identical comment in `decompress_streaming_bsc`). Stdout bypasses this.
-    struct TmpCleanup(std::path::PathBuf);
-    impl Drop for TmpCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
     let tmp_output = if is_stdout {
         None
     } else {
@@ -233,7 +236,9 @@ pub(crate) fn decompress_streaming_bsc_dispatch(
         name.push(atomic_tmp_suffix());
         Some(output_path.with_file_name(name))
     };
-    let tmp_guard = tmp_output.as_ref().map(|p| TmpCleanup(p.clone()));
+    let tmp_guard = tmp_output
+        .as_ref()
+        .map(|p| crate::compression::TmpCleanup::new(p.clone()));
     let write_path = tmp_output.as_deref().unwrap_or(output_path);
 
     info!(
@@ -281,7 +286,7 @@ pub(crate) fn decompress_streaming_bsc_dispatch(
     }
 
     if let (Some(tmp), Some(guard)) = (tmp_output.as_ref(), tmp_guard) {
-        std::mem::forget(guard);
+        guard.disarm();
         if let Err(e) = std::fs::rename(tmp, output_path) {
             let _ = std::fs::remove_file(tmp);
             anyhow::bail!("Failed to rename temp file to {:?}: {}", output_path, e);
@@ -304,11 +309,9 @@ pub(super) fn decompress_streaming_bsc(args: &DecompressConfig) -> Result<()> {
     // qz only writes v5 chunk-major archives. v4/legacy archives are rejected
     // upstream (`require_streamable_v5`); guard here too so this entry point is
     // safe if called directly.
-    if !is_chunk_major_v5(&args.input)? {
-        anyhow::bail!(
-            "v4/legacy archives are no longer supported — recompress with current qz \
-             (this build only reads v5 chunk-major archives)."
-        );
+    let version = archive_version_of(&args.input)?;
+    if version != super::ARCHIVE_VERSION_CHUNK_MAJOR {
+        return Err(super::unsupported_version_error(version));
     }
 
     // v5 carries no num_reads in the front header (it lives in the footer);
@@ -354,9 +357,14 @@ fn decompress_streaming_with_indices(
     bits_per_qual: usize,
     quality_binning: QualityBinning,
     has_rc_canon: bool,
+    // `Some(n)` iff these indices span the whole archive, so the last record emits
+    // `n` terminator bytes. Callers that decode a sub-range pass `None`.
+    final_terminator_len: Option<usize>,
+    tally: Option<&mut ChunkByteTally>,
     header_compressor_code: u8,
     quality_compressor_code: u8,
     is_fasta: bool,
+    layout: crate::io::TextLayout,
     max_block_len: usize,
     max_inflight: usize,
 ) -> Result<()> {
@@ -414,6 +422,9 @@ fn decompress_streaming_with_indices(
         eff_bits_per_qual,
         quality_binning,
         is_fasta,
+        layout,
+        final_terminator_len,
+        tally,
         max_inflight,
         max_block_len,
     )
@@ -490,6 +501,7 @@ pub(super) struct SingleEndStreamMeta {
     pub(super) bits_per_qual: usize,
     pub(super) quality_binning: QualityBinning,
     pub(super) is_fasta: bool,
+    pub(super) layout: crate::io::TextLayout,
 }
 
 /// Parse the v5 single-end front header exactly as `decompress_v5_to_writer`
@@ -551,6 +563,7 @@ pub(super) fn read_single_end_stream_meta(
         bits_per_qual,
         quality_binning,
         is_fasta: h.is_fasta(),
+        layout: h.text_layout(),
     })
 }
 
@@ -608,6 +621,10 @@ fn decompress_v5_to_writer(
             ("rc_flags", plan.rc_flags.as_ref()),
         ],
     )?;
+    // Computed before `plan` is moved into the call below.
+    let final_terminator_len = plan
+        .covers_archive_end
+        .then_some(plan.final_terminator_len as usize);
     decompress_streaming_with_indices(
         output,
         archive_path,
@@ -623,6 +640,8 @@ fn decompress_v5_to_writer(
         meta.quality_binning.bits_per_quality(),
         meta.quality_binning,
         meta.has_rc_canon,
+        final_terminator_len,
+        None,
         // `decompress_streaming_with_indices` re-resolves codecs from these raw
         // codes (and the plan's quality presence), so feed it the raw header
         // codes — identical to the pre-refactor call.
@@ -636,19 +655,23 @@ fn decompress_v5_to_writer(
             _ => crate::compression::codec_ids::CODEC_BSC,
         },
         meta.is_fasta,
+        // Footer fact, not a header fact — see `DecodePlan::fasta_wrap_width`.
+        crate::io::TextLayout { fasta_wrap: plan.fasta_wrap_width, ..meta.layout },
         max_block_len,
         max_inflight,
     )
 }
 
-/// True if `archive_path` is a version-5 chunk-major archive. Reads only the
-/// 8-byte v2 prefix. Used to route between the v5 decode and the v4 path.
-fn is_chunk_major_v5(archive_path: &std::path::Path) -> Result<bool> {
+/// The archive's version byte. Reads only the 8-byte v2 prefix.
+///
+/// Returns the byte rather than a bool so callers can report WHICH version they
+/// found: older and newer are opposite problems with opposite remedies.
+fn archive_version_of(archive_path: &std::path::Path) -> Result<u8> {
     use std::io::Read;
     let mut f0 = std::fs::File::open(archive_path)?;
     let mut prefix = [0u8; super::V2_PREFIX_SIZE];
     f0.read_exact(&mut prefix)?;
-    Ok(super::read_archive_version(&prefix)? == super::ARCHIVE_VERSION_CHUNK_MAJOR)
+    super::read_archive_version(&prefix)
 }
 
 /// Best-effort peek of a v5 archive's read count from the first footer field,
@@ -715,7 +738,18 @@ pub(super) fn decompress_to_writer_impl(
 /// (bounded channels, per-block cursor, robustness fixes) is fully exercised
 /// during deep verify. Only v5 chunk-major archives are supported; legacy v4
 /// archives are rejected with a recompress hint.
-fn verify_streaming(input: &std::path::Path, hasher: &mut HashWriter) -> Result<ArchiveHeader> {
+///
+/// Deep verify passes `tally: Some`, which makes the writer cap each emission
+/// batch at the next chunk boundary so every produced byte can be attributed to
+/// the chunk that emitted it (see `ChunkByteTally`) — so its batch shape
+/// deliberately differs from plain decompress, which always passes `None` and
+/// never caps. This is a documented trade: the row-by-row size-table check is
+/// worth more than batch-shape fidelity between the two paths.
+fn verify_streaming(
+    input: &std::path::Path,
+    hasher: &mut HashWriter,
+    tally: Option<&mut ChunkByteTally>,
+) -> Result<ArchiveHeader> {
     use std::io::Read;
 
     let mut file = std::fs::File::open(input)
@@ -772,6 +806,12 @@ fn verify_streaming(input: &std::path::Path, hasher: &mut HashWriter) -> Result<
             "Verifying {} reads (v5 chunk-major streaming)...",
             num_reads
         );
+        // Deep verify hashes the RECONSTRUCTED bytes, so it must reproduce the same
+        // final terminator decompress will write — otherwise verify would pass on an
+        // archive whose decode output differs from what it hashed.
+        let final_terminator_len = plan
+            .covers_archive_end
+            .then_some(plan.final_terminator_len as usize);
         decompress_streaming_with_indices(
             hasher,
             input,
@@ -787,9 +827,14 @@ fn verify_streaming(input: &std::path::Path, hasher: &mut HashWriter) -> Result<
             quality_binning.bits_per_quality(),
             quality_binning,
             h.has_rc_canon(),
+            final_terminator_len,
+            tally,
             h.header_compressor_code,
             h.quality_compressor_code,
             is_fasta,
+            // The wrap width is a FOOTER fact, so stamp it onto the header's layout here
+            // — `text_layout()` alone cannot know it.
+            crate::io::TextLayout { fasta_wrap: plan.fasta_wrap_width, ..h.text_layout() },
             max_block_len,
             max_inflight,
         )?;
@@ -804,10 +849,26 @@ fn verify_streaming(input: &std::path::Path, hasher: &mut HashWriter) -> Result<
         });
     }
 
-    anyhow::bail!(
-        "v4/legacy archives are no longer supported — recompress with current qz \
-         (this build only reads v5 chunk-major archives)."
-    )
+    // Reached only when the version byte is not v5: name the version so an older
+    // and a newer archive get their own (opposite) remedies.
+    Err(super::unsupported_version_error(archive_version_of(input)?))
+}
+
+/// Per-chunk emitted byte counts for `archive`, by reconstructing it into a discarding
+/// hasher. Test-only: this is what deep verify computes internally, exposed so the
+/// attribution can be checked on its own before any consumer depends on it.
+pub(crate) fn tally_for_test(archive: &std::path::Path) -> Result<Vec<u64>> {
+    let layout = read_chunk_layout_impl(archive)?;
+    let mut tally = ChunkByteTally::new_from_layout(&layout);
+    let mut hasher = HashWriter::new();
+    verify_streaming(archive, &mut hasher, Some(&mut tally))?;
+    tally.rows().ok_or_else(|| {
+        anyhow::anyhow!(
+            "chunk byte tally is short: {} of {} boundaries recorded",
+            tally.cumulative_bytes.len(),
+            tally.boundaries.len()
+        )
+    })
 }
 
 /// Resolve a CLI thread count: 0 means "auto-detect", otherwise honor it.
@@ -867,12 +928,81 @@ pub(super) fn verify(config: &VerifyConfig) -> Result<VerifyResult> {
         return verify_fast(input_path, start_time);
     }
 
+    // qz only writes v5 chunk-major archives; reject anything else up front — before
+    // the layout read below, so a non-v5 archive fails with the version error (which
+    // tells the user what to do about it) rather than a generic parse error from
+    // inside the layout reader.
+    require_streamable_v5(input_path)?;
+
+    // One footer read supplies BOTH halves: the per-chunk record counts that become
+    // the tally's boundaries, and the CRC-checked size-table rows to compare against.
+    let layout = read_chunk_layout_impl(input_path)?;
+    let mut tally = ChunkByteTally::new_from_layout(&layout);
     let mut hasher = HashWriter::new();
 
-    // qz only writes v5 chunk-major archives; reject anything else up front.
-    require_streamable_v5(input_path)?;
     info!("Verifying (streaming mode)...");
-    let hdr = verify_streaming(input_path, &mut hasher)?;
+    let hdr = verify_streaming(input_path, &mut hasher, Some(&mut tally))?;
+
+    // Cross-check the archive's own size table against what it actually reconstructed,
+    // ROW BY ROW. An aggregate comparison accepts a table whose rows are individually
+    // wrong but sum correctly — and `qz merge` rebuilds this table by concatenating
+    // each shard's rows, so a merge bug that mis-orders them produces exactly that
+    // shape. Per-chunk rows are also what direct-write decode actually consumes: it
+    // pre-sizes one output region per chunk and demands an exact write.
+    //
+    // The two figures are commensurable because `stage_one` sizes every record with a
+    // FULL line ending while decode emits the footer's short final terminator on the
+    // last record, and the writer subtracts that shortfall from the LAST chunk's row.
+    // Without that adjustment this check would reject every correct archive whose
+    // input ends unterminated.
+    //
+    // DEEP ONLY. Fast verify returns above and never reconstructs the output, so it
+    // has no second set of figures; it must keep passing on an archive this rejects.
+    if !layout.per_chunk_decoded_bytes.is_empty() {
+        // Only the SIZE vector goes empty for an archive with no table;
+        // `per_chunk_reads` is built from the directory entries and is always
+        // populated. So absence is tested here and nowhere else.
+        let Some(rows) = tally.rows() else {
+            anyhow::bail!(
+                "internal error: chunk byte tally is short ({} of {} boundaries); \
+                 deep verify cannot cross-check this archive",
+                tally.cumulative_bytes.len(),
+                tally.boundaries.len()
+            );
+        };
+        let n = layout.per_chunk_decoded_bytes.len();
+        if rows.len() != n {
+            anyhow::bail!(
+                "archive is internally inconsistent: ChunkDecodedSizes has {n} rows \
+                 but the archive reconstructs in {} chunks",
+                rows.len()
+            );
+        }
+        for (c, (&emitted, &expected)) in
+            rows.iter().zip(layout.per_chunk_decoded_bytes.iter()).enumerate()
+        {
+            if emitted != expected {
+                anyhow::bail!(
+                    "archive is internally inconsistent: ChunkDecodedSizes says chunk \
+                     {c} decodes to {expected} bytes but it reconstructs to {emitted} \
+                     ({n} chunks total; first mismatch shown). Decoding with --numa \
+                     would fail; this archive should be recompressed."
+                );
+            }
+        }
+        // The rows just compared above and `hasher`'s running total are two
+        // independently-maintained counters over the same reconstructed bytes
+        // (per-chunk `produced` in the writer vs `HashWriter::total_bytes`). They
+        // cannot diverge today — both are fed by the same emitted batches — but
+        // nothing else asserts that, so re-establish the link. `debug_assert`, not
+        // `bail`: this guards an internal invariant, not archive corruption, so it
+        // must not open a new rejection path in release builds.
+        debug_assert_eq!(
+            rows.iter().sum::<u64>(),
+            hasher.total_bytes(),
+            "chunk byte tally rows must sum to the hasher's own running total"
+        );
+    }
 
     let elapsed = start_time.elapsed();
     info!("Verification completed in {:.2}s", elapsed.as_secs_f64());
@@ -892,6 +1022,107 @@ pub(super) fn verify(config: &VerifyConfig) -> Result<VerifyResult> {
         mode: VerifyMode::Deep,
         elapsed_secs: elapsed.as_secs_f64(),
     })
+}
+
+/// Per-entry statistics from a fast-verify walk.
+///
+/// The walker never constructs a `VerifyResult`: the field conventions are
+/// mode-specific and disagree. Single-end counts payload bytes; paired, cluster
+/// and reference count whole entries; cluster and reference report zero per-role
+/// compressed lengths while paired populates them. Each mode's wrapper builds its
+/// own result from these numbers. Anything per-role (paired's three compressed
+/// lengths) is the decomposer's own business, accumulated in its captured state
+/// — that is what its `FnMut` bound is for — not something the walker computes
+/// for the three callers that would throw it away.
+#[derive(Debug)]
+pub(crate) struct WalkStats {
+    pub blocks_verified: u32,
+    pub total_bytes: u64,
+}
+
+/// How one directory entry's bytes break into CRC-checkable blocks.
+///
+/// Returns `(blocks_verified, sum_of_record_counts, bytes_to_tally)` and
+/// CRC-checks each block as it goes. `bytes_to_tally` is what THIS mode counts,
+/// so the convention stays with the mode that owns it.
+///
+/// `&mut dyn FnMut`, not `fn`: a decomposer may carry mutable state across
+/// entries. No current caller does — reference's NBitmap/Consensus base-count
+/// cross-check was deleted once `validate_reference_directory{,_single}` was
+/// shown to prove that relation before the walk ever runs — but `FnMut` is the
+/// strictly more permissive bound, so a stateless closure still satisfies it
+/// while a stateful one stays expressible.
+///
+/// The WHOLE entry, not just its `role`: a decomposer's error wording is its own,
+/// and cluster's names `e.offset` (`"cluster frame at offset {}"`) while its inline
+/// record-count cross-check names `e.record_count`. A role-only parameter could not
+/// express either, so migrating cluster onto the walker would have had to silently
+/// reword two user-visible errors. Modes that only need the role match on `e.role`.
+pub(crate) type Decompose<'a> =
+    &'a mut dyn FnMut(&chunk_directory::ChunkDirEntry, &[u8]) -> Result<(u32, u64, u64)>;
+
+/// Walk every directory entry, CRC-check its blocks via `decompose`, and
+/// cross-check each entry's block record-count sum against its directory
+/// `record_count`. Mode-independent.
+///
+/// `skip_global` skips `GLOBAL_SENTINEL` entries. Paired needs it: the
+/// whole-archive `ChunkDecodedSizes` global is a bare single-end frame, not a
+/// paired `write_segment_blob`, so it cannot be parsed as a paired segment. This
+/// is an explicit parameter, not a silent special case.
+///
+/// There is deliberately no finalization callback: a per-entry interface cannot
+/// express a check that must run AFTER the loop. Any such check belongs in the
+/// caller, which runs it on its decomposer's accumulated state once this returns.
+///
+/// The per-entry buffer is allocated from `e.length` with no cap of its own, which
+/// is safe ONLY because every caller builds `dir` through
+/// `chunk_directory::read_v5_footer`, whose `validate_directory_spans` has already
+/// proved each `[offset, offset+length)` lies inside `[header_end, footer_start)`.
+/// A future caller that hand-builds a `ChunkDirectory` must bound it itself.
+pub(crate) fn fast_verify_walk(
+    archive: &std::path::Path,
+    dir: &chunk_directory::ChunkDirectory,
+    skip_global: bool,
+    decompose: Decompose<'_>,
+) -> Result<WalkStats> {
+    use chunk_directory::GLOBAL_SENTINEL;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(archive)?;
+    let mut stats = WalkStats {
+        blocks_verified: 0,
+        total_bytes: 0,
+    };
+
+    for e in &dir.entries {
+        if skip_global && e.chunk_index == GLOBAL_SENTINEL {
+            continue;
+        }
+        file.seek(SeekFrom::Start(e.offset))?;
+        // `try_from`, not `as usize`: the reference and cluster readers this walker
+        // replaces both reject an over-usize length by name rather than truncating
+        // it (a truncated buffer would CRC-check the wrong bytes), so the shared
+        // walker keeps that guard instead of dropping it on migration.
+        let len = usize::try_from(e.length)
+            .map_err(|_| anyhow::anyhow!("entry length {} exceeds usize", e.length))?;
+        let mut bytes = vec![0u8; len];
+        file.read_exact(&mut bytes)?;
+
+        let (blocks, rc_sum, tally) = decompose(e, &bytes)?;
+        if rc_sum != e.record_count {
+            anyhow::bail!(
+                "entry (chunk {}, mate {}, role {:?}) block record_count sum {} != {}",
+                e.chunk_index,
+                e.mate,
+                e.role,
+                rc_sum,
+                e.record_count
+            );
+        }
+        stats.blocks_verified += blocks;
+        stats.total_bytes += tally;
+    }
+    Ok(stats)
 }
 
 /// Fast verify: walk every block frame in each stream and verify its
@@ -992,28 +1223,16 @@ fn verify_fast(input_path: &std::path::Path, start_time: Instant) -> Result<Veri
                 if let Some(e) = dir.entries.iter().find(|e| {
                     e.chunk_index == GLOBAL_SENTINEL && e.role == StreamRole::ChunkDecodedSizes
                 }) {
-                    if e.length < 12 {
-                        anyhow::bail!(
-                            "ChunkDecodedSizes frame too short ({} bytes, need >= 12)",
-                            e.length
-                        );
-                    }
                     file.seek(SeekFrom::Start(e.offset))?;
                     let mut frame = vec![0u8; e.length as usize];
                     file.read_exact(&mut frame)?;
-                    let block_len = u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize;
-                    let record_count = u32::from_le_bytes(frame[4..8].try_into().unwrap());
-                    let crc = u32::from_le_bytes(frame[8..12].try_into().unwrap());
-                    let payload = &frame[12..];
-                    if payload.len() != block_len {
-                        anyhow::bail!(
-                            "ChunkDecodedSizes frame: block_len field {block_len} != actual payload bytes {}",
-                            payload.len()
-                        );
-                    }
-                    bsc::verify_block_frame_crc(crc, record_count, payload)?;
+                    let f = bsc::parse_block_frame(&frame)
+                        .map_err(|err| anyhow::anyhow!("ChunkDecodedSizes frame: {err:#}"))?;
+                    bsc::verify_block_frame_crc(f.crc, f.record_count, f.payload)?;
                     total_blocks += 1;
-                    total_compressed += payload.len() as u64;
+                    // Single-end tallies PAYLOAD bytes, not whole-entry bytes. The
+                    // modes deliberately disagree here; do not "harmonise" it.
+                    total_compressed += f.payload.len() as u64;
                 }
             }
 
@@ -1057,10 +1276,11 @@ fn verify_fast(input_path: &std::path::Path, start_time: Instant) -> Result<Veri
         }
     }
 
-    anyhow::bail!(
-        "v4/legacy archives are no longer supported — recompress with current qz \
-         (this build only reads v5 chunk-major archives)."
-    )
+    // Reached only when the version byte is not v5: name the version so an older
+    // and a newer archive get their own (opposite) remedies.
+    Err(super::unsupported_version_error(archive_version_of(
+        input_path,
+    )?))
 }
 
 /// One block's location and metadata, from the per-block frame.
@@ -1136,6 +1356,20 @@ impl StreamCursor {
     fn refill(&mut self) -> Result<bool> {
         match self.rx.recv() {
             Ok(Ok((rc, data))) => {
+                // A valid encoder never emits an empty (0-record) frame. A refilled
+                // 0-record block would fall straight through the `records_left == 0`
+                // guard (which only inspects the PREVIOUS block, before refill) to
+                // `records_left -= 1`, underflowing the u32 (debug: panic; release:
+                // wraps to u32::MAX, then greedily decodes garbage records out of an
+                // attacker-controlled block). Reject it here — the same invariant
+                // `validate_single_end_directory` enforces for bare single-end frames.
+                if rc == 0 {
+                    anyhow::bail!(
+                        "stream {}: block with record_count 0 (empty frames are never \
+                         emitted; archive corrupt or tampered)",
+                        self.name
+                    );
+                }
                 self.current = Some(CurrentBlock {
                     records_left: rc,
                     data,
@@ -1590,7 +1824,28 @@ fn bounded_fqz_producer(
     tx: std::sync::mpsc::SyncSender<Result<(u32, Vec<u8>), String>>,
     max_inflight: usize,
 ) -> Result<()> {
-    const MAX_INFLIGHT_FQZ: usize = 4;
+    // fqz gets HALF the general `MAX_PARALLEL_DECOMPRESS`, not the same 4 every
+    // other stream outgrew. `decompress_qualities_fqzcomp` holds roughly 2x its
+    // block's quality bytes at peak (the per-sub-chunk decode output, the
+    // concatenated `decoded_quals`, then the varint-prefixed `output`), so half the
+    // general cap keeps its in-flight memory in line with the other producers.
+    //
+    // Measured (5 reps each, alternating, medians) on 5M reads:
+    //
+    //   full-resolution quality (38 levels, quality = 76% of archive)
+    //     cap 4  4.59 s  1.88 GB
+    //     cap 8  3.67 s  2.03 GB   <- 1.25x for +8% RSS
+    //     cap 16 3.49 s  2.03 GB      1.32x, but wider spread (3.41-4.01)
+    //
+    //   binned quality (4 levels, quality = 17% of archive), 21 blocks
+    //     cap 4  2.70 GB      no wall difference between any cap (all noise)
+    //     cap 8  2.77 GB   <- +0.07 GB
+    //     cap 16 3.03 GB      +0.33 GB for nothing
+    //
+    // So 8 takes most of the win where quality dominates and costs almost nothing
+    // where it does not; 16 pays real memory on binned archives (what NovaSeq
+    // emits) for no gain. Output is byte-identical at every cap.
+    const MAX_INFLIGHT_FQZ: usize = MAX_PARALLEL_DECOMPRESS / 2;
     let mi = max_inflight.clamp(1, MAX_INFLIGHT_FQZ);
     run_parallel_producer(
         archive_path,
@@ -1823,8 +2078,53 @@ const FORMAT_SUB_CHUNK: usize = 512;
 /// (which still emits the empty `\n+\n\n`). RC preserves length. Single source of
 /// truth for the per-chunk size table; cross-checked by the test
 /// `fastq_output_len_matches_formatter` below.
-pub(crate) fn fastq_output_len(is_fasta: bool, header_len: usize, seq_len: usize, qual_len: usize) -> u64 {
-    if is_fasta { (header_len + seq_len + 2) as u64 } else { (header_len + seq_len + qual_len + 5) as u64 }
+pub(crate) fn fastq_output_len(
+    is_fasta: bool,
+    layout: crate::io::TextLayout,
+    header_len: usize,
+    seq_len: usize,
+    qual_len: usize,
+    // Terminator bytes after this record's LAST line — the same value
+    // `assemble_fastq_record` is given. These two are one invariant, pinned together
+    // by `fastq_output_len_matches_formatter`: this is the footer's decoded-size
+    // table, and the NUMA direct-write path checks `written == table` exactly, so a
+    // byte the formatter emits and this function does not count is a hard decode
+    // failure rather than a smaller file.
+    final_terminator_len: usize,
+) -> u64 {
+    // CRLF adds one byte per emitted line: 2 lines for FASTA, 4 for FASTQ. This is
+    // the footer's decoded-size table, so an unaccounted byte here mis-sizes every
+    // seek offset — the same reason this function exists as one source of truth.
+    let nl = layout.nl().len();
+    // Every line but the last is fully terminated; only the last can be short.
+    // A wrapped FASTA record emits ONE line per `fasta_wrap` bytes of sequence, so it
+    // carries that many terminators, not one. Width 0 (and any record that fits on one
+    // line) keeps the original single-line count.
+    let lines_before_last = if is_fasta {
+        let w = usize::from(layout.fasta_wrap);
+        // 0 sequence lines when the sequence is empty: the header line IS the record.
+        if seq_len == 0 {
+            0
+        } else if w == 0 || seq_len <= w {
+            1
+        } else {
+            seq_len.div_ceil(w)
+        }
+    } else {
+        3
+    };
+    let term_total = lines_before_last * nl + final_terminator_len.min(nl);
+    if is_fasta {
+        (header_len + seq_len + term_total) as u64
+    } else {
+        // header, sequence, '+', quality — 4 terminated lines plus the '+' itself.
+        // A '+' line repeating the id adds the id WITHOUT its leading '@'.
+        let plus_echo = match layout.plus_line {
+            crate::io::PlusLine::Bare => 0,
+            crate::io::PlusLine::RepeatsId => header_len.saturating_sub(1),
+        };
+        (header_len + seq_len + qual_len + 1 + plus_echo + term_total) as u64
+    }
 }
 
 /// Assemble one FASTQ record into `out`, applying RC and quality unpacking
@@ -1842,32 +2142,90 @@ pub(crate) fn fastq_output_len(is_fasta: bool, header_len: usize, seq_len: usize
 ///   raw order matches whichever direction the writer emits.
 /// * `QualityInput::Packed` uses `columnar::unpack_qualities_to_writer` —
 ///   identical to the serial path.
+///
+/// `pub(super)` so the paired legacy decoder shares it. It used to be private, and the
+/// legacy decoder therefore grew its own copy that hardcoded `\n` and `\n+\n` — which
+/// silently stripped every CR from a CRLF archive routed to it. One formatter is the
+/// only way that class of bug stays fixed.
 #[inline]
-fn assemble_fastq_record(
+pub(super) fn assemble_fastq_record(
     header: &[u8],
     sequence: &[u8],
     rc_flag: u8,
     quality: QualityInput<'_>,
     is_fasta: bool,
+    layout: crate::io::TextLayout,
+    // Terminator bytes to emit after this record's LAST line. `layout.nl().len()` for
+    // every record but the archive's final one, which uses the v5 footer's value so a
+    // file that ended mid-terminator comes back byte-identical. Emitting the right
+    // bytes here rather than trimming at a sink is what makes gzip, stdout, NUMA
+    // direct-write, part-file assembly, deep-verify and the public writer API all
+    // correct at once — several of those cannot un-write a byte at all.
+    final_terminator_len: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    out.extend_from_slice(header);
-    out.push(b'\n');
-
-    if rc_flag != 0 {
-        let rc_seq = dna_utils::reverse_complement_canonical(sequence);
-        out.extend_from_slice(&rc_seq);
+    let nl = layout.nl();
+    debug_assert!(final_terminator_len <= nl.len());
+    let last_nl = &nl[..final_terminator_len.min(nl.len())];
+    if is_fasta && layout.headers_are_fastq {
+        // The stored headers came from FASTQ and begin '@'. Swap the sigil here — the one
+        // place that knows it is emitting FASTA. Length is unchanged, which keeps
+        // `fastq_output_len`'s size table (and every seek offset) exact.
+        out.push(b'>');
+        out.extend_from_slice(header.get(1..).unwrap_or(&[]));
     } else {
-        out.extend_from_slice(sequence);
+        out.extend_from_slice(header);
     }
+
+    let rc_owned;
+    let seq: &[u8] = if rc_flag != 0 {
+        rc_owned = dna_utils::reverse_complement_canonical(sequence);
+        &rc_owned
+    } else {
+        sequence
+    };
+
+    // A FASTA record whose header is followed straight by the next header has NO sequence
+    // line, so the header's own terminator ends the record. Emitting an empty sequence
+    // line here is what made `>a\n>b\n...` come back one byte longer, with compress
+    // exiting 0 — the same defect as the final terminator, in a corner of the FASTA path.
+    if is_fasta && seq.is_empty() {
+        out.extend_from_slice(last_nl);
+        return Ok(());
+    }
+    out.extend_from_slice(nl);
 
     if is_fasta {
         // FASTA: header ('>' prefix) + sequence only — no '+'/quality lines.
-        out.push(b'\n');
+        //
+        // The sequence is stored UNWRAPPED, so the input's line breaks have to be rebuilt
+        // from the width the v5 footer recorded. Width 0 means the input was one line per
+        // record, which is what this did before the field existed — and what an empty
+        // sequence needs too (one empty line, not zero lines).
+        let w = usize::from(layout.fasta_wrap);
+        if w == 0 || seq.len() <= w {
+            out.extend_from_slice(seq);
+            out.extend_from_slice(last_nl);
+            return Ok(());
+        }
+        let mut chunks = seq.chunks(w).peekable();
+        while let Some(line) = chunks.next() {
+            out.extend_from_slice(line);
+            // Only the record's LAST line may carry a short terminator.
+            out.extend_from_slice(if chunks.peek().is_some() { nl } else { last_nl });
+        }
         return Ok(());
     }
 
-    out.extend_from_slice(b"\n+\n");
+    out.extend_from_slice(seq);
+    out.extend_from_slice(nl);
+    out.push(b'+');
+    if layout.plus_line == crate::io::PlusLine::RepeatsId {
+        // The '+' line repeated the id verbatim; `header` still carries its leading
+        // '@', which the '+' replaces.
+        out.extend_from_slice(header.get(1..).unwrap_or(&[]));
+    }
+    out.extend_from_slice(nl);
     match quality {
         QualityInput::None => {
             // Discarded-quality archives still emit the 4-line FASTQ shape
@@ -1886,7 +2244,7 @@ fn assemble_fastq_record(
             out.extend_from_slice(qual);
         }
     }
-    out.push(b'\n');
+    out.extend_from_slice(last_nl);
     Ok(())
 }
 
@@ -1907,7 +2265,15 @@ pub(super) fn format_batch_parallel(
     rc_flags: &[u8], // empty slice = no RC
     quality_inputs: &[QualityInput<'_>],
     is_fasta: bool,
+    layout: crate::io::TextLayout,
     est_per_record: usize,
+    // `Some(n)` iff the LAST record of THIS batch is the archive's final record, which
+    // then emits `n` terminator bytes instead of the full line ending. `None` for every
+    // other batch. The caller decides because this function sees only a slice: it has
+    // no global record index, no decode plan and no mate. In particular it must NOT be
+    // derived from a decode plan's record count — a RANGED decode sets that to the
+    // range's count, so every NUMA shard would trim its own last record mid-file.
+    final_terminator_len: Option<usize>,
 ) -> Result<Vec<Vec<u8>>> {
     use rayon::prelude::*;
 
@@ -1924,20 +2290,88 @@ pub(super) fn format_batch_parallel(
         .map(|start| -> Result<Vec<u8>> {
             let end = (start + FORMAT_SUB_CHUNK).min(n);
             let mut out = Vec::with_capacity((end - start) * est_per_record + 64);
+            let full_nl = layout.nl().len();
             for i in start..end {
                 let rc = if has_rc { rc_flags[i] } else { 0 };
+                // Only the batch's final record can be the archive's final record.
+                let term = match final_terminator_len {
+                    Some(t) if i + 1 == n => t,
+                    _ => full_nl,
+                };
                 assemble_fastq_record(
                     &headers[i],
                     &sequences[i],
                     rc,
                     quality_inputs[i],
                     is_fasta,
+                    layout,
+                    term,
                     &mut out,
                 )?;
             }
             Ok(out)
         })
         .collect()
+}
+
+/// Per-chunk emitted-byte tally, for a caller that must attribute output bytes to the
+/// chunk that produced them — deep verify's row-by-row size-table check.
+///
+/// `boundaries` holds cumulative record counts at each chunk END, ascending, with the
+/// last equal to the archive's `num_reads`. The writer appends to `cumulative_bytes`
+/// each time `emitted` reaches the next boundary, so the two vectors end the same
+/// length and consecutive differences of `cumulative_bytes` are the per-chunk emitted
+/// byte counts.
+///
+/// Attribution is exact only because the writer caps every batch at the next boundary,
+/// so no batch straddles two chunks. Removing that cap silently mis-attributes bytes
+/// while still producing a correct total — which is exactly the defect this whole
+/// mechanism exists to catch, so do not "optimise" the cap away.
+///
+/// Cost: the cap is bounded by archive size, so it is not a denial-of-service, but a
+/// pathological `chunk_records` near 1 forces one `format_batch_parallel` call per
+/// chunk instead of one per `FORMAT_BATCH_SIZE` records — a 2-batch verify can become
+/// an N-batch one.
+pub(super) struct ChunkByteTally {
+    pub boundaries: Vec<u64>,
+    pub cumulative_bytes: Vec<u64>,
+}
+
+impl ChunkByteTally {
+    /// Build an empty tally whose `boundaries` are the cumulative record counts at
+    /// each chunk's end (ascending, last equal to `num_reads`), derived from
+    /// `layout`'s per-chunk read counts. `cumulative_bytes` starts empty — the
+    /// streaming writer fills it in as it reconstructs the archive.
+    pub(super) fn new_from_layout(layout: &ChunkLayout) -> Self {
+        Self {
+            boundaries: layout
+                .per_chunk_reads
+                .iter()
+                .scan(0u64, |acc, &c| {
+                    *acc += c;
+                    Some(*acc)
+                })
+                .collect(),
+            cumulative_bytes: Vec::new(),
+        }
+    }
+
+    /// Turn `cumulative_bytes` into per-chunk row values (consecutive differences).
+    /// Returns `None` when the tally is short — fewer `cumulative_bytes` entries were
+    /// recorded than there are `boundaries` — without formatting a message, so each
+    /// caller can bail in its own words.
+    pub(super) fn rows(&self) -> Option<Vec<u64>> {
+        if self.cumulative_bytes.len() != self.boundaries.len() {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(self.cumulative_bytes.len());
+        let mut prev = 0u64;
+        for &c in &self.cumulative_bytes {
+            rows.push(c - prev);
+            prev = c;
+        }
+        Some(rows)
+    }
 }
 
 /// Bounded streaming writer: emit records in parallel-formatted batches from
@@ -1970,6 +2404,14 @@ pub(super) fn bounded_write_records_independent(
     bits_per_qual: usize,
     quality_binning: QualityBinning,
     is_fasta: bool,
+    layout: crate::io::TextLayout,
+    // `Some(n)` iff this stream ends the ARCHIVE, in which case its final record emits
+    // `n` terminator bytes. `None` for a ranged/shard decode that merely ends its own
+    // slice — trimming there would drop a terminator mid-file.
+    final_terminator_len: Option<usize>,
+    // `Some` only from deep verify, which needs per-chunk byte attribution. Every
+    // other caller passes `None` and is byte-for-byte unaffected.
+    mut tally: Option<&mut ChunkByteTally>,
     max_inflight: usize,
     max_block_len: usize,
 ) -> Result<()> {
@@ -2071,6 +2513,9 @@ pub(super) fn bounded_write_records_independent(
         // (~`FORMAT_BATCH_SIZE × avg_record_size`, ~9 MiB at 150 bp) plus the
         // parallel output (~same magnitude).
         let mut emitted: u64 = 0;
+        // Bytes PRODUCED, not bytes accepted downstream: `push_and_flush` buffers, so
+        // a sink-side counter would lag behind the batch that produced them.
+        let mut produced: u64 = 0;
         let mut headers: Vec<Vec<u8>> = Vec::with_capacity(FORMAT_BATCH_SIZE);
         let mut sequences: Vec<Vec<u8>> = Vec::with_capacity(FORMAT_BATCH_SIZE);
         let mut rc_flags: Vec<u8> = if rc_cur.is_some() {
@@ -2098,7 +2543,17 @@ pub(super) fn bounded_write_records_independent(
             packed_quals.clear();
             qual_lengths.clear();
 
-            let batch_n = (num_reads - emitted).min(FORMAT_BATCH_SIZE as u64) as usize;
+            // Cap the batch at the next chunk boundary so no batch straddles two
+            // chunks. Without this the tally would attribute a straddling batch's
+            // bytes entirely to one chunk — wrong rows, correct total, which is the
+            // exact failure this mechanism exists to detect.
+            let mut batch_n = (num_reads - emitted).min(FORMAT_BATCH_SIZE as u64);
+            if let Some(t) = tally.as_ref()
+                && let Some(&next) = t.boundaries.get(t.cumulative_bytes.len())
+            {
+                batch_n = batch_n.min(next - emitted);
+            }
+            let batch_n = batch_n as usize;
 
             // Drain the batch from the cursors (serial — cursors hold &mut state).
             for _ in 0..batch_n {
@@ -2172,7 +2627,10 @@ pub(super) fn bounded_write_records_independent(
                 &rc_flags,
                 &quality_inputs,
                 is_fasta,
+                layout,
                 est_per_record,
+                // Only the batch that ends this stream can hold the archive's last record.
+                if emitted + batch_n as u64 == num_reads { final_terminator_len } else { None },
             )?;
 
             // Write each sub-chunk's bytes sequentially to preserve order.
@@ -2182,7 +2640,13 @@ pub(super) fn bounded_write_records_independent(
                 }
             }
 
+            produced += assembled.iter().map(|c| c.len() as u64).sum::<u64>();
             emitted += batch_n as u64;
+            if let Some(t) = tally.as_mut()
+                && t.boundaries.get(t.cumulative_bytes.len()) == Some(&emitted)
+            {
+                t.cumulative_bytes.push(produced);
+            }
         }
 
         flush_remaining(output, &buf)
@@ -2191,16 +2655,25 @@ pub(super) fn bounded_write_records_independent(
 
 /// Cursor over the R2 `HeaderDelta` op stream for the unified paired writer.
 ///
-/// The delta op stream is tiny (~1-3 B/record — typically one substituted mate
-/// field byte), so on first use we drain the whole BSC-decoded stream into one
-/// `ops` buffer, then apply ops **record-by-record** against the lockstep R1 id via
-/// `header_delta::apply_one_op`. Peak extra RAM = the whole ops stream, a small
-/// fraction of the FASTQ (and far less than materialising a chunk).
+/// Applies ops **record-by-record** against the lockstep R1 id via
+/// `header_delta::try_apply_one_op`, pulling one decoded block from the producer
+/// only when the current one runs out. Consumed bytes are dropped from the front of
+/// the window on every pull, so peak extra RAM is ONE decoded block plus at most one
+/// partially-received op — constant in the record count, not proportional to it.
+///
+/// It would be simpler to drain the whole stream up front, and that is what this
+/// used to do; it silently made peak RAM scale with the archive and broke the
+/// bounded-memory contract the rest of the paired writer keeps. `tests_bounded`
+/// pins the behaviour by holding a later block back and requiring record 0 anyway.
 struct R2DeltaCursor {
     rx: std::sync::mpsc::Receiver<Result<(u32, Vec<u8>), String>>,
+    /// Sliding window over the op stream; `ops[o..]` is not yet consumed.
     ops: Vec<u8>,
     o: usize,
-    loaded: bool,
+    /// The producer has dropped its sender — no further blocks will arrive.
+    drained: bool,
+    /// Cumulative decompressed bytes pulled so far, checked against `cap`.
+    pulled: usize,
     /// Cumulative decompressed-size cap for the concatenated op stream (a
     /// content-derived bound). A forged HeaderDelta stream could otherwise chain
     /// many valid blocks into an unbounded allocation, so refuse past the cap —
@@ -2213,32 +2686,58 @@ impl R2DeltaCursor {
             rx,
             ops: Vec::new(),
             o: 0,
-            loaded: false,
+            drained: false,
+            pulled: 0,
             cap,
         }
     }
-    fn ensure_loaded(&mut self) -> Result<()> {
-        if self.loaded {
-            return Ok(());
+
+    /// Append the next decoded block to the window, dropping the already-consumed
+    /// prefix first. `Ok(false)` means the producer is finished.
+    fn pull_block(&mut self) -> Result<bool> {
+        if self.drained {
+            return Ok(false);
         }
-        // Drain every decoded block (in order) until the producer drops its sender.
-        while let Ok(msg) = self.rx.recv() {
-            let (_rc, block) =
-                msg.map_err(|e| anyhow::anyhow!("R2 header-delta producer: {e}"))?;
-            if self.ops.len().saturating_add(block.len()) > self.cap {
-                anyhow::bail!(
-                    "R2 header-delta op stream exceeds cap of {} bytes (decompression bomb?)",
-                    self.cap
-                );
-            }
-            self.ops.extend_from_slice(&block);
+        let Ok(msg) = self.rx.recv() else {
+            self.drained = true;
+            return Ok(false);
+        };
+        let (_rc, block) = msg.map_err(|e| anyhow::anyhow!("R2 header-delta producer: {e}"))?;
+        self.pulled = self.pulled.saturating_add(block.len());
+        if self.pulled > self.cap {
+            anyhow::bail!(
+                "R2 header-delta op stream exceeds cap of {} bytes (decompression bomb?)",
+                self.cap
+            );
         }
-        self.loaded = true;
-        Ok(())
+        // Retire the consumed prefix so the window stays bounded by one block plus
+        // the straddling remainder, however long the stream is.
+        if self.o > 0 {
+            self.ops.drain(..self.o);
+            self.o = 0;
+        }
+        self.ops.extend_from_slice(&block);
+        Ok(true)
     }
+
     fn next_id(&mut self, r1: &[u8]) -> Result<Vec<u8>> {
-        self.ensure_loaded()?;
-        crate::compression::paired::header_delta::apply_one_op(&self.ops, &mut self.o, r1)
+        use crate::compression::paired::header_delta::{OpOutcome, try_apply_one_op};
+        loop {
+            // Hand the live offset over directly: `try_apply_one_op` restores it on
+            // `NeedMoreBytes`, so a shadow copy here would be a second rewind that
+            // could silently mask a broken one in the parser.
+            match try_apply_one_op(&self.ops, &mut self.o, r1)? {
+                OpOutcome::Applied(id) => return Ok(id),
+                OpOutcome::NeedMoreBytes => {
+                    if !self.pull_block()? {
+                        anyhow::bail!(
+                            "R2 header-delta op stream ended mid-op at offset {} (corrupt archive)",
+                            self.o
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2321,6 +2820,11 @@ pub(super) fn bounded_write_records_paired(
     bits_per_qual: usize,
     quality_binning: QualityBinning,
     is_fasta: bool,
+    layout: crate::io::TextLayout,
+    // Per-mate (0-based), `Some(n)` iff this stream ends the ARCHIVE. R1 and R2 are
+    // separate files and either may end unterminated, so these are independent.
+    // Interleaved output is ONE file: only its very last record — R2's — can be short.
+    final_terminator_len: [Option<usize>; 2],
     max_inflight: usize,
     max_block_len: usize,
 ) -> Result<()> {
@@ -2507,8 +3011,14 @@ pub(super) fn bounded_write_records_paired(
 
             match sink {
                 PairedSink::Two(out1, out2) => {
-                    let a1 = format_batch_parallel(&h1, &s1, &no_rc, &qi1, is_fasta, est_per_record)?;
-                    let a2 = format_batch_parallel(&h2, &s2, &no_rc, &qi2, is_fasta, est_per_record)?;
+                    let last_batch = emitted + batch_n as u64 == num_pairs;
+                    let (t1, t2) = if last_batch {
+                        (final_terminator_len[0], final_terminator_len[1])
+                    } else {
+                        (None, None)
+                    };
+                    let a1 = format_batch_parallel(&h1, &s1, &no_rc, &qi1, is_fasta, layout, est_per_record, t1)?;
+                    let a2 = format_batch_parallel(&h2, &s2, &no_rc, &qi2, is_fasta, layout, est_per_record, t2)?;
                     for chunk_out in &a1 {
                         if push_and_flush(&mut **out1, &mut buf1, chunk_out)? {
                             return Ok(());
@@ -2542,7 +3052,15 @@ pub(super) fn bounded_write_records_paired(
                         qii.push(q2i.next().unwrap());
                     }
                     drop((h1i, s1i, h2i, s2i));
-                    let ai = format_batch_parallel(&hi, &si, &no_rc, &qii, is_fasta, est_per_record)?;
+                    // One interleaved file ends with R2's last record, so only mate 1's
+                    // value applies; R1's last record sits mid-file and stays fully
+                    // terminated.
+                    let ti = if emitted + batch_n as u64 == num_pairs {
+                        final_terminator_len[1]
+                    } else {
+                        None
+                    };
+                    let ai = format_batch_parallel(&hi, &si, &no_rc, &qii, is_fasta, layout, est_per_record, ti)?;
                     for chunk_out in &ai {
                         if push_and_flush(&mut **out, &mut buf1, chunk_out)? {
                             return Ok(());
@@ -2619,7 +3137,19 @@ pub(super) fn decompress_paired_streaming_v5(
 ) -> Result<()> {
     let r1 = build_paired_mate_indices(archive_path, dir, 1)?;
     let r2 = build_paired_mate_indices(archive_path, dir, 2)?;
-    bounded_write_records_paired_from_indices(archive_path, hdr, &r1, &r2, sink)
+    // Whole archive: both mates end here. Note the index bases differ — the footer
+    // field is 0-based while `build_paired_mate_indices` takes 1-based mate numbers.
+    bounded_write_records_paired_from_indices(
+        archive_path,
+        hdr,
+        &r1,
+        &r2,
+        sink,
+        [
+            Some(dir.final_terminator_len[0] as usize),
+            Some(dir.final_terminator_len[1] as usize),
+        ],
+    )
 }
 
 /// Tail of [`decompress_paired_streaming_v5`], factored so the full paired path
@@ -2636,6 +3166,8 @@ pub(super) fn bounded_write_records_paired_from_indices(
     r1: &PairedMateIndices,
     r2: &PairedMateIndices,
     sink: &mut PairedSink<'_>,
+    // Per-mate (0-based); `None` for a range that does not end the archive.
+    final_terminator_len: [Option<usize>; 2],
 ) -> Result<()> {
     let (max_block_len, max_inflight) = decode_block_bounds(hdr.encoding_type);
     let quality_binning = code_to_binning(hdr.quality_binning_code)?;
@@ -2690,6 +3222,8 @@ pub(super) fn bounded_write_records_paired_from_indices(
         bits_per_qual,
         quality_binning,
         hdr.is_fasta(),
+        hdr.text_layout(),
+        final_terminator_len,
         max_inflight,
         max_block_len,
     )
@@ -2704,6 +3238,18 @@ pub(super) struct DecodePlan {
     pub qualities: Option<StreamIndex>,
     pub rc_flags: Option<StreamIndex>,
     pub num_reads: u64,
+    /// Terminator bytes the archive's FINAL record emits, from the v5 footer.
+    pub final_terminator_len: u8,
+    /// FASTA wrap width from the footer; 0 when the input was not wrapped.
+    pub fasta_wrap_width: u16,
+    /// Whether this plan actually contains the archive's final record.
+    ///
+    /// MUST NOT be inferred from `num_reads`: a ranged decode sets that to the
+    /// RANGE's record count (see `build_indices_from_footer_range`), so "the last
+    /// record I will emit" is true for every NUMA shard. Trimming on that would drop
+    /// a terminator in the MIDDLE of the output file. This is computed from the
+    /// footer's chunk count instead, which is archive-scoped.
+    pub covers_archive_end: bool,
 }
 
 /// Build one role's `StreamIndex`, optionally restricted to chunks `[start, end)`.
@@ -2826,6 +3372,15 @@ pub(super) fn build_role_index_mate_range(
                 .ok_or_else(|| anyhow::anyhow!("paired/ref entry: frame length overflow"))?;
             if payload_end > seg_end {
                 anyhow::bail!("paired/ref entry: frame payload exceeds segment");
+            }
+            // A valid encoder never emits a 0-record frame. Reject it here (parity
+            // with the single-end `validate_single_end_directory` check) so a forged
+            // inner frame can't reach the StreamCursor and underflow `records_left`.
+            if inline.record_count == 0 {
+                anyhow::bail!(
+                    "paired/ref entry (role {role:?}, mate {mate}): inner frame record_count 0 \
+                     (empty frames are never emitted; archive corrupt)"
+                );
             }
             blocks.push(BlockEntry {
                 record_count: inline.record_count,
@@ -3216,6 +3771,9 @@ pub(super) fn build_indices_from_footer(
 
     // Build per-role indices, adopting each block's CRC from the inline header.
     let mut plan = DecodePlan {
+        final_terminator_len: dir.final_terminator_len[0],
+        fasta_wrap_width: dir.fasta_wrap_width,
+        covers_archive_end: true,
         headers: build_role_index(&dir, StreamRole::Headers)?,
         sequences: build_role_index(&dir, StreamRole::Sequence)?,
         qualities: {
@@ -3255,6 +3813,11 @@ pub(super) fn build_indices_from_footer_range(
     let mut file = std::fs::File::open(archive_path)?;
     validate_single_end_directory(&dir, &mut file, max_block_len, has_rc_canon)?; // whole-dir
     let mut plan = DecodePlan {
+        final_terminator_len: dir.final_terminator_len[0],
+        fasta_wrap_width: dir.fasta_wrap_width,
+        // From the FOOTER's chunk count — archive-scoped. `num_reads` below is the
+        // range's own record count and would be true for every shard.
+        covers_archive_end: chunk_range.is_none_or(|(_, b)| b >= dir.num_chunks),
         headers: build_role_index_range(&dir, StreamRole::Headers, chunk_range)?,
         sequences: build_role_index_range(&dir, StreamRole::Sequence, chunk_range)?,
         qualities: { let q = build_role_index_range(&dir, StreamRole::Qual, chunk_range)?; if q.blocks.is_empty() { None } else { Some(q) } },
@@ -3409,13 +3972,13 @@ pub(super) fn read_chunk_layout_impl(archive: &std::path::Path) -> Result<ChunkL
         );
     }
 
-    // Cluster archives (archive_type 3) decode through a bespoke, order-dropping path
-    // (`cluster::decompress_cluster`) whose per-read data is bucket-bound, not
-    // chunk-range addressable — they are NOT shardable. Report a valid non-shardable
-    // layout (rather than bailing on the unrecognized type below) so the NUMA driver
-    // routes them to in-process decode instead of crashing under `--numa N`. Per-chunk
-    // tables are left empty: a non-shardable layout never feeds the partitioner.
-    if archive_type == 3 {
+    // Cluster archives (archive_type 3 single-end, 5 paired) decode through a bespoke,
+    // order-dropping path (`cluster::decompress_cluster`) whose per-read data is
+    // bucket-bound, not chunk-range addressable — they are NOT shardable. Report a valid
+    // non-shardable layout (rather than bailing on the unrecognized type below) so the
+    // NUMA driver routes them to in-process decode instead of crashing under `--numa N`.
+    // Per-chunk tables are left empty: a non-shardable layout never feeds the partitioner.
+    if ArchiveKind::from_wire(archive_type).is_some_and(ArchiveKind::is_cluster) {
         return Ok(ChunkLayout {
             archive_type,
             encoding_type: h.encoding_type,
@@ -3476,22 +4039,36 @@ pub(super) fn read_chunk_layout_impl(archive: &std::path::Path) -> Result<ChunkL
     }
 
     let (per_chunk_decoded_bytes, decoded_sizes_per_mate) = match decoded_sizes_span {
-        Some((off, len)) if len > 12 => {
+        Some((off, len)) => {
             use std::io::{Read, Seek, SeekFrom};
             let mut f = std::fs::File::open(archive)?;
             f.seek(SeekFrom::Start(off))?;
             let mut frame = vec![0u8; len as usize];
             f.read_exact(&mut frame)?;
-            let block_len = u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize;
-            let record_count = u32::from_le_bytes(frame[4..8].try_into().unwrap());
-            let crc = u32::from_le_bytes(frame[8..12].try_into().unwrap());
-            let payload = &frame[12..];
-            if payload.len() != block_len {
+            let bf = super::bsc::parse_block_frame(&frame)
+                .map_err(|err| anyhow::anyhow!("ChunkDecodedSizes frame: {err:#}"))?;
+            // A present-but-degenerate table is NOT the same as an absent one, and the
+            // difference decides whether deep verify cross-checks this archive at all.
+            // `None` below means the archive carries no ChunkDecodedSizes block, which
+            // is legal (`validate_single_end_global_entries` never requires one) and
+            // makes verify skip the row comparison. A table that IS present but carries
+            // no rows is malformed or forged, and falling through to the empty arm would
+            // silently DISABLE that cross-check on precisely the input most likely to be
+            // hostile.
+            //
+            // This is a rule about ROWS IN A TABLE, not about framing: an empty frame is
+            // valid framing and `parse_block_frame` accepts it by design. The rule
+            // belongs here, where "row" means something. Sabotaging the parser to reject
+            // a 12-byte frame instead reddens THIS test — `verify_size_table_cli::
+            // deep_verify_rejects_a_present_but_degenerate_size_table` pins the message
+            // below, which can only be produced once the parse has succeeded.
+            if bf.payload.is_empty() {
                 anyhow::bail!(
-                    "ChunkDecodedSizes frame: block_len field {block_len} != actual payload bytes {}",
-                    payload.len()
+                    "ChunkDecodedSizes frame is {len} bytes: a table that is present must carry \
+                     a 12-byte header plus at least one row"
                 );
             }
+            let (record_count, crc, payload) = (bf.record_count, bf.crc, bf.payload);
             // Canonical frame-CRC check (shared with every other v5 block) — preserves
             // stored/computed hex in the error message for corruption triage.
             super::bsc::verify_block_frame_crc(crc, record_count, payload)?;
@@ -3522,7 +4099,7 @@ pub(super) fn read_chunk_layout_impl(archive: &std::path::Path) -> Result<ChunkL
             }
             (per_chunk, per_mate)
         }
-        _ => (Vec::new(), Vec::new()),
+        None => (Vec::new(), Vec::new()),
     };
 
     let shardable = !(archive_type == 1 && paired_uses_mixed_r2_header(&dir));
@@ -3655,6 +4232,18 @@ pub(super) fn decode_chunk_range_impl(
     }
     if gzipped && layout.archive_type != 0 {
         anyhow::bail!("--gzipped is only supported for single-end archives");
+    }
+    // Cluster archives decode through the bespoke, order-dropping
+    // `cluster::decompress_cluster` path, whose per-read data is bucket-bound rather
+    // than chunk-range addressable. `read_chunk_layout_impl` above already reports
+    // them non-shardable, so the NUMA driver never plans ranges for them — but a
+    // hand-run `_numa-decode-worker` still reaches here, and must be told WHY rather
+    // than "unknown archive_type" about a type qz itself just wrote.
+    if ArchiveKind::from_wire(layout.archive_type).is_some_and(ArchiveKind::is_cluster) {
+        anyhow::bail!(
+            "cluster archives are not chunk-range decodable (archive_type {})",
+            layout.archive_type
+        );
     }
     match layout.archive_type {
         0 => decode_chunk_range_single(archive, chunk_start, chunk_end, threads, gzipped, gzip_level, out_parts, regions),
@@ -3897,6 +4486,14 @@ fn decode_chunk_range_paired(
     }
     let r1 = build_paired_mate_indices_range(archive, &dir, 1, Some((a, b)))?;
     let r2 = build_paired_mate_indices_range(archive, &dir, 2, Some((a, b)))?;
+    // Archive-scoped, from the FOOTER's chunk count: only the shard holding the last
+    // chunk owns the archive's final record. A range's own record count would be true
+    // for every shard and would trim mid-file.
+    let ends_archive = b >= dir.num_chunks;
+    let final_terminator_len = [
+        ends_archive.then_some(dir.final_terminator_len[0] as usize),
+        ends_archive.then_some(dir.final_terminator_len[1] as usize),
+    ];
 
     if !direct {
         // Part-file path: each mate written from byte 0; the driver concatenates.
@@ -3910,6 +4507,7 @@ fn decode_chunk_range_paired(
             &r1,
             &r2,
             &mut PairedSink::Two(&mut w1, &mut w2),
+            final_terminator_len,
         )?;
         w1.flush()?;
         w2.flush()?;
@@ -3942,6 +4540,7 @@ fn decode_chunk_range_paired(
         &r1,
         &r2,
         &mut PairedSink::Two(&mut w1, &mut w2),
+        final_terminator_len,
     );
     // Classify a confirmed overrun (table underestimate) before the raw io error.
     if w1.exceeded {
@@ -3977,12 +4576,19 @@ fn run_single_writer(
     max_inflight: usize,
     max_block_len: usize,
 ) -> Result<()> {
+    // Archive-scoped: a shard that does not hold the final chunk passes None.
+    let final_terminator_len = plan
+        .covers_archive_end
+        .then_some(plan.final_terminator_len as usize);
     bounded_write_records_independent(
         out, num_reads, archive,
         &plan.headers, &plan.sequences, plan.qualities.as_ref(), plan.rc_flags.as_ref(),
         meta.header_codec, meta.sequence_codec, meta.quality_codec,
         meta.const_seq_len, meta.const_qual_len, meta.has_sequence_hints,
         meta.bits_per_qual, meta.quality_binning, meta.is_fasta,
+        crate::io::TextLayout { fasta_wrap: plan.fasta_wrap_width, ..meta.layout },
+        final_terminator_len,
+        None,
         max_inflight, max_block_len,
     )
 }
@@ -3990,6 +4596,105 @@ fn run_single_writer(
 #[cfg(test)]
 mod tests_bounded {
     use super::*;
+
+    // ── R2 header-delta cursor: bounded RAM ──────────────────────────────
+
+    /// Ops for three records, split into two blocks at a byte that falls in the
+    /// MIDDLE of record 1's literal op — so the second block is genuinely required
+    /// for records 1-2, and the split exercises an op straddling a block boundary.
+    fn split_delta_ops() -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<u8>, Vec<u8>) {
+        let r1: Vec<Vec<u8>> = vec![b"@a".to_vec(), b"@b".to_vec(), b"@c:1".to_vec()];
+        let r2: Vec<Vec<u8>> = vec![
+            b"@a".to_vec(),                     // Same  — 1 byte
+            b"@completely-different".to_vec(),  // Literal — long
+            b"@c:2".to_vec(),                   // Substitute
+        ];
+        let r1r: Vec<&[u8]> = r1.iter().map(|v| v.as_slice()).collect();
+        let r2r: Vec<&[u8]> = r2.iter().map(|v| v.as_slice()).collect();
+        let (ops, offsets) =
+            crate::compression::paired::header_delta::encode(&r1r, &r2r);
+        let split = offsets[1] + 3; // inside record 1's literal payload
+        assert!(split > offsets[1] && split < offsets[2]);
+        (r1, r2, ops[..split].to_vec(), ops[split..].to_vec())
+    }
+
+    #[test]
+    fn r2_delta_cursor_emits_a_record_before_the_whole_op_stream_arrives() {
+        // The paired decode writer promises bounded RAM: peak memory constant in the
+        // record count. Draining every op block up front breaks that — and it is
+        // observable without measuring RSS: a cursor that must see the WHOLE stream
+        // cannot answer for record 0 while the producer still holds later blocks.
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+
+        let (r1, r2, block0, block1) = split_delta_ops();
+        let (tx, rx) = channel::<Result<(u32, Vec<u8>), String>>();
+        let (gate_tx, gate_rx) = channel::<()>();
+        let (done_tx, done_rx) = channel::<Result<Vec<u8>, String>>();
+
+        std::thread::spawn(move || {
+            tx.send(Ok((1, block0))).ok();
+            // Hold the rest of the stream back until the test releases the gate.
+            gate_rx.recv().ok();
+            tx.send(Ok((2, block1))).ok();
+        });
+        std::thread::spawn(move || {
+            let mut cur = R2DeltaCursor::new(rx, 1 << 20);
+            for id in &r1 {
+                if done_tx
+                    .send(cur.next_id(id).map_err(|e| e.to_string()))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+
+        let first = done_rx.recv_timeout(Duration::from_secs(10));
+        assert!(
+            !matches!(first, Err(RecvTimeoutError::Timeout)),
+            "record 0 was not emitted while the producer still held a later block: \
+             the cursor is draining the whole op stream before the first record, \
+             which makes peak RAM scale with the record count"
+        );
+        assert_eq!(first.unwrap().unwrap(), r2[0]);
+
+        // Release the rest of the stream; the straddling op and the tail must decode.
+        gate_tx.send(()).unwrap();
+        for expected in &r2[1..] {
+            let got = done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("cursor stalled after the remaining block was sent")
+                .expect("op straddling the block boundary failed to decode");
+            assert_eq!(&got, expected);
+        }
+    }
+
+    #[test]
+    fn r2_delta_cursor_still_refuses_a_stream_past_its_cap() {
+        // Lazy pulling must not weaken the decompression-bomb guard: the cap now
+        // bounds the CUMULATIVE bytes pulled, so a stream that chains past it fails
+        // even though no single block does.
+        use std::sync::mpsc::channel;
+        let (tx, rx) = channel::<Result<(u32, Vec<u8>), String>>();
+        // A literal op announcing 1000 bytes, then blocks of filler: the cursor must
+        // keep pulling to satisfy it, and blow the cap while doing so.
+        let mut first = vec![2u8, 0xE8, 0x07]; // opcode 2, varint 1000
+        first.extend(std::iter::repeat_n(b'x', 59)); // 62 bytes total
+        tx.send(Ok((1, first))).unwrap();
+        for _ in 0..3 {
+            tx.send(Ok((1, vec![b'x'; 64]))).unwrap();
+        }
+        drop(tx);
+        let mut cur = R2DeltaCursor::new(rx, 100);
+        let err = cur
+            .next_id(b"@a")
+            .expect_err("a stream past the cap must be refused");
+        assert!(
+            err.to_string().contains("cap"),
+            "error should name the cap, got: {err}"
+        );
+    }
 
     // ── BoundedCountingWriter overrun hardening ──────────────────────────
 
@@ -4033,12 +4738,34 @@ mod tests_bounded {
         assert!(cur.read_one_record_seq_with_hint(true).is_err());
     }
 
+    #[test]
+    fn read_one_record_varint_rejects_zero_record_block() {
+        // A forged inner frame claiming record_count == 0 must be rejected, not
+        // underflow `records_left: u32` (0 - 1 panics in debug / wraps to
+        // u32::MAX in release, then greedily decodes garbage records). Valid
+        // encoders never emit empty frames, so a 0-record block is corruption.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok((0u32, vec![0x01, b'A']))).unwrap(); // 0 records, non-empty payload
+        drop(tx);
+        let mut cur = StreamCursor::new(rx, "test");
+        assert!(cur.read_one_record_varint().is_err());
+    }
+
+    #[test]
+    fn read_one_record_const_rejects_zero_record_block() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok((0u32, vec![b'A'; 4]))).unwrap();
+        drop(tx);
+        let mut cur = StreamCursor::new(rx, "test");
+        assert!(cur.read_one_record_const(1).is_err());
+    }
+
     // ── assemble_fastq_record unit tests ─────────────────────────────────
 
     #[test]
     fn test_assemble_no_quality() {
         let mut out = Vec::new();
-        assemble_fastq_record(b"@read1", b"ACGT", 0, QualityInput::None, false, &mut out).unwrap();
+        assemble_fastq_record(b"@read1", b"ACGT", 0, QualityInput::None, false, crate::io::TextLayout::default(), 1, &mut out).unwrap();
         // Discarded-quality archives still emit the 4-line FASTQ shape
         // with empty quality.
         assert_eq!(&out, b"@read1\nACGT\n+\n\n");
@@ -4048,8 +4775,47 @@ mod tests_bounded {
     fn test_assemble_fasta() {
         // With is_fasta, emit FASTA: header ('>' prefix) + sequence, no +/quality.
         let mut out = Vec::new();
-        assemble_fastq_record(b">seq1", b"ACGT", 0, QualityInput::None, true, &mut out).unwrap();
+        assemble_fastq_record(b">seq1", b"ACGT", 0, QualityInput::None, true, crate::io::TextLayout::default(), 1, &mut out).unwrap();
         assert_eq!(&out, b">seq1\nACGT\n");
+    }
+
+    /// The sigil swap must be CONDITIONAL. `FLAG_FASTA` used to mean both "the input was
+    /// FASTA" and "the input was FASTQ, emit FASTA", so decode pushed '>' and copied
+    /// header[1..] unconditionally — which rewrote the first byte of any FASTA header that
+    /// did not already have one (`Xr` came back `>r`, same length, invisible to the size
+    /// table). This fixture bypasses the reader's '>' guard to test the formatter directly,
+    /// because no input the reader accepts can tell the two behaviours apart.
+    #[test]
+    fn fasta_headers_are_emitted_verbatim_unless_they_came_from_fastq() {
+        let fasta_input = crate::io::TextLayout {
+            headers_are_fastq: false,
+            ..crate::io::TextLayout::default()
+        };
+        let mut out = Vec::new();
+        assemble_fastq_record(
+            b"Xr", b"AC", 0, QualityInput::None, true, fasta_input, 1, &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            out, b"Xr\nAC\n",
+            "a FASTA-input archive must emit its stored header verbatim, got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+
+        let from_fastq = crate::io::TextLayout {
+            headers_are_fastq: true,
+            ..crate::io::TextLayout::default()
+        };
+        out.clear();
+        assemble_fastq_record(
+            b"@r", b"AC", 0, QualityInput::None, true, from_fastq, 1, &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            out, b">r\nAC\n",
+            "a quality-dropped FASTQ archive must have its '@' swapped for '>', got {:?}",
+            String::from_utf8_lossy(&out)
+        );
     }
 
     #[test]
@@ -4061,6 +4827,8 @@ mod tests_bounded {
             0,
             QualityInput::Decoded(b"IIII"),
             false,
+            crate::io::TextLayout::default(),
+            1,
             &mut out,
         )
         .unwrap();
@@ -4076,6 +4844,8 @@ mod tests_bounded {
             1, // RC flag set → emit reverse-complement
             QualityInput::Decoded(b"IIII"),
             false,
+            crate::io::TextLayout::default(),
+            1,
             &mut out,
         )
         .unwrap();
@@ -4091,6 +4861,8 @@ mod tests_bounded {
             1,
             QualityInput::Decoded(b"abcd"),
             false,
+            crate::io::TextLayout::default(),
+            1,
             &mut out2,
         )
         .unwrap();
@@ -4117,6 +4889,8 @@ mod tests_bounded {
                 binning,
             },
             false,
+            crate::io::TextLayout::default(),
+            1,
             &mut out,
         )
         .unwrap();
@@ -4144,6 +4918,8 @@ mod tests_bounded {
                 binning,
             },
             false,
+            crate::io::TextLayout::default(),
+            1,
             &mut out,
         )
         .unwrap();
@@ -4159,7 +4935,7 @@ mod tests_bounded {
         let rc: Vec<u8> = Vec::new();
         let quals: Vec<QualityInput<'_>> = vec![QualityInput::None; 5];
 
-        let out = format_batch_parallel(&headers, &seqs, &rc, &quals, false, 32).unwrap();
+        let out = format_batch_parallel(&headers, &seqs, &rc, &quals, false, crate::io::TextLayout::default(), 32, None).unwrap();
         let combined: Vec<u8> = out.into_iter().flatten().collect();
         let expected =
             b"@r0\nSEQ0\n+\n\n@r1\nSEQ1\n+\n\n@r2\nSEQ2\n+\n\n@r3\nSEQ3\n+\n\n@r4\nSEQ4\n+\n\n";
@@ -4435,7 +5211,7 @@ mod tests_bounded {
     fn footer_indices_match_directory() {
         use crate::compression::chunk_directory::{ChunkDirEntry, ChunkDirectory, StreamRole};
         // Two header frames and one sequence frame; verify per-role StreamIndex.
-        let dir = ChunkDirectory {
+        let dir = ChunkDirectory { fasta_wrap_width: 0, fasta_max_line: 0, final_terminator_len: [1, 1],
             num_reads: 7,
             num_chunks: 2,
             entries: vec![
@@ -4489,7 +5265,7 @@ mod tests_bounded {
             length: 100,
             record_count: rc,
         };
-        let dir = ChunkDirectory {
+        let dir = ChunkDirectory { fasta_wrap_width: 0, fasta_max_line: 0, final_terminator_len: [1, 1],
             num_reads: 30,
             num_chunks: 3,
             entries: vec![mk(0, 10, 1000), mk(1, 10, 2000), mk(2, 10, 3000)],
@@ -4523,17 +5299,147 @@ mod tests_bounded {
     #[test]
     fn fastq_output_len_matches_formatter() {
         let mut out = Vec::new();
-        assemble_fastq_record(b"@r1 x", b"ACGT", 0, QualityInput::Decoded(b"IIII"), false, &mut out).unwrap();
-        assert_eq!(out.len() as u64, fastq_output_len(false, b"@r1 x".len(), 4, 4));
+        assemble_fastq_record(b"@r1 x", b"ACGT", 0, QualityInput::Decoded(b"IIII"), false, crate::io::TextLayout::default(), 1, &mut out).unwrap();
+        assert_eq!(out.len() as u64, fastq_output_len(false, crate::io::TextLayout::default(), b"@r1 x".len(), 4, 4, 1));
         out.clear();
-        assemble_fastq_record(b"@r1", b"ACGT", 1, QualityInput::Decoded(b"IIII"), false, &mut out).unwrap();
-        assert_eq!(out.len() as u64, fastq_output_len(false, 3, 4, 4)); // RC keeps length
+        assemble_fastq_record(b"@r1", b"ACGT", 1, QualityInput::Decoded(b"IIII"), false, crate::io::TextLayout::default(), 1, &mut out).unwrap();
+        assert_eq!(out.len() as u64, fastq_output_len(false, crate::io::TextLayout::default(), 3, 4, 4, 1)); // RC keeps length
         out.clear();
-        assemble_fastq_record(b"@r2", b"ACGT", 0, QualityInput::None, false, &mut out).unwrap();
-        assert_eq!(out.len() as u64, fastq_output_len(false, 3, 4, 0)); // no-quality FASTQ
+        assemble_fastq_record(b"@r2", b"ACGT", 0, QualityInput::None, false, crate::io::TextLayout::default(), 1, &mut out).unwrap();
+        assert_eq!(out.len() as u64, fastq_output_len(false, crate::io::TextLayout::default(), 3, 4, 0, 1)); // no-quality FASTQ
         out.clear();
-        assemble_fastq_record(b">r3", b"ACGTAC", 0, QualityInput::None, true, &mut out).unwrap();
-        assert_eq!(out.len() as u64, fastq_output_len(true, 3, 6, 0)); // FASTA
+        assemble_fastq_record(b">r3", b"ACGTAC", 0, QualityInput::None, true, crate::io::TextLayout::default(), 1, &mut out).unwrap();
+        assert_eq!(out.len() as u64, fastq_output_len(true, crate::io::TextLayout::default(), 3, 6, 0, 1)); // FASTA
+
+        // CRLF must agree too. This table drives the footer's decoded sizes and every
+        // seek offset derived from them, so one unaccounted byte per line silently
+        // mis-slices a ranged decode of a CRLF archive.
+        // A '+' line repeating the id adds the id's bytes to every record.
+        let echo = crate::io::TextLayout {
+            fasta_wrap: 0,
+            line_ending: crate::io::LineEnding::Lf,
+            plus_line: crate::io::PlusLine::RepeatsId,
+            headers_are_fastq: false,
+        };
+        out.clear();
+        assemble_fastq_record(b"@r1 x", b"ACGT", 0, QualityInput::Decoded(b"IIII"), false, echo, echo.nl().len(), &mut out).unwrap();
+        assert!(out.starts_with(b"@r1 x\nACGT\n+r1 x\n"), "got {:?}", String::from_utf8_lossy(&out));
+        assert_eq!(out.len() as u64, fastq_output_len(false, echo, b"@r1 x".len(), 4, 4, echo.nl().len()));
+
+        let crlf = crate::io::TextLayout {
+            fasta_wrap: 0,
+            line_ending: crate::io::LineEnding::Crlf,
+            plus_line: crate::io::PlusLine::Bare,
+            headers_are_fastq: false,
+        };
+        for (hdr, seq, qual, is_fasta, q) in [
+            (&b"@r1 x"[..], &b"ACGT"[..], 4usize, false, QualityInput::Decoded(b"IIII")),
+            (&b"@r2"[..], &b"ACGT"[..], 0, false, QualityInput::None),
+            (&b">r3"[..], &b"ACGTAC"[..], 0, true, QualityInput::None),
+        ] {
+            out.clear();
+            assemble_fastq_record(hdr, seq, 0, q, is_fasta, crlf, crlf.nl().len(), &mut out).unwrap();
+            assert_eq!(
+                out.len() as u64,
+                fastq_output_len(is_fasta, crlf, hdr.len(), seq.len(), qual, crlf.nl().len()),
+                "CRLF size table disagrees with the formatter for {:?}",
+                String::from_utf8_lossy(hdr)
+            );
+        }
+    }
+
+    #[test]
+    fn fastq_output_len_matches_formatter_for_a_short_final_terminator() {
+        // The archive's final record emits FEWER terminator bytes than the line ending,
+        // so the size table has to shrink by exactly the same amount. These two are the
+        // halves of one invariant: the NUMA direct-write path checks `written == table`
+        // byte-for-byte, so a formatter that emits n bytes while the table still counts
+        // nl.len() is a hard decode failure, not merely a wrong-sized file.
+        let mut out = Vec::new();
+        for layout in [
+            crate::io::TextLayout::default(), // LF
+            crate::io::TextLayout {
+                fasta_wrap: 0,
+                line_ending: crate::io::LineEnding::Crlf,
+                plus_line: crate::io::PlusLine::Bare,
+                headers_are_fastq: false,
+            },
+        ] {
+            for n in 0..=layout.nl().len() {
+                for (hdr, seq, qual, is_fasta, q) in [
+                    (&b"@r1 x"[..], &b"ACGT"[..], 4usize, false, QualityInput::Decoded(b"IIII")),
+                    (&b">r3"[..], &b"ACGTAC"[..], 0, true, QualityInput::None),
+                ] {
+                    out.clear();
+                    assemble_fastq_record(hdr, seq, 0, q, is_fasta, layout, n, &mut out).unwrap();
+                    assert_eq!(
+                        out.len() as u64,
+                        fastq_output_len(is_fasta, layout, hdr.len(), seq.len(), qual, n),
+                        "{:?} terminator len {n}: table disagrees with formatter for {:?}",
+                        layout.line_ending,
+                        String::from_utf8_lossy(hdr)
+                    );
+                }
+            }
+        }
+    }
+
+    /// The SAME invariant, for WRAPPED FASTA — the branch this file's wrap support added.
+    ///
+    /// The two tests above pin the pair only at `fasta_wrap: 0`, so they never reach
+    /// `seq.chunks(w)` in the formatter or `seq_len.div_ceil(w)` in the counter. Outside
+    /// review caught that, and sabotage confirmed it: replacing `div_ceil(w)` with `/ w`
+    /// left the ENTIRE 746-test qz-lib suite green. Nothing anywhere saw it.
+    ///
+    /// The lengths below are chosen around the boundaries that separate the two
+    /// expressions: 0 (empty — header line IS the record), below w, exactly w, exactly
+    /// k*w (where `div_ceil` and `/` agree, so it must not be the only case), and k*w+1
+    /// (where they differ by one line's terminator).
+    #[test]
+    fn fastq_output_len_matches_formatter_for_wrapped_fasta() {
+        let mut out = Vec::new();
+        for w in [1u16, 3, 4] {
+            for layout in [
+                crate::io::TextLayout {
+                    fasta_wrap: w,
+                    line_ending: crate::io::LineEnding::Lf,
+                    plus_line: crate::io::PlusLine::Bare,
+                    headers_are_fastq: false,
+                },
+                crate::io::TextLayout {
+                    fasta_wrap: w,
+                    line_ending: crate::io::LineEnding::Crlf,
+                    plus_line: crate::io::PlusLine::Bare,
+                    headers_are_fastq: false,
+                },
+            ] {
+                for n in 0..=layout.nl().len() {
+                    for seq_len in 0..=(usize::from(w) * 3 + 1) {
+                        let seq = vec![b'A'; seq_len];
+                        let hdr = b">r";
+                        out.clear();
+                        assemble_fastq_record(
+                            hdr,
+                            &seq,
+                            0,
+                            QualityInput::None,
+                            true,
+                            layout,
+                            n,
+                            &mut out,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            out.len() as u64,
+                            fastq_output_len(true, layout, hdr.len(), seq_len, 0, n),
+                            "wrap {w} {:?} terminator {n} seq_len {seq_len}: \
+                             table disagrees with formatter",
+                            layout.line_ending
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -4541,10 +5447,10 @@ mod tests_bounded {
         use crate::compression::chunk_directory::{ChunkDirEntry, ChunkDirectory, StreamRole, GLOBAL_SENTINEL};
         let good = ChunkDirEntry { chunk_index: GLOBAL_SENTINEL, role: StreamRole::ChunkDecodedSizes, mate: 0, codec: 0, offset: 120, length: 25, record_count: 1 };
         let seq = ChunkDirEntry { chunk_index: 0, role: StreamRole::Sequence, mate: 0, codec: 1, offset: 100, length: 20, record_count: 1 };
-        let ok = ChunkDirectory { num_reads: 1, num_chunks: 1, entries: vec![seq.clone(), good.clone()] };
+        let ok = ChunkDirectory { fasta_wrap_width: 0, fasta_max_line: 0, final_terminator_len: [1, 1], num_reads: 1, num_chunks: 1, entries: vec![seq.clone(), good.clone()] };
         assert!(validate_single_end_global_entries(&ok).is_ok());
         // no globals at all is fine
-        let none = ChunkDirectory { num_reads: 1, num_chunks: 1, entries: vec![seq.clone()] };
+        let none = ChunkDirectory { fasta_wrap_width: 0, fasta_max_line: 0, final_terminator_len: [1, 1], num_reads: 1, num_chunks: 1, entries: vec![seq.clone()] };
         assert!(validate_single_end_global_entries(&none).is_ok());
         // foreign global role rejected
         let mut foreign = ok.clone(); foreign.entries[1].role = StreamRole::Sequence;
@@ -4556,5 +5462,204 @@ mod tests_bounded {
         let mut wm = ok.clone(); wm.entries[1].mate = 1; assert!(validate_single_end_global_entries(&wm).is_err());
         let mut wc = ok.clone(); wc.entries[1].codec = 1; assert!(validate_single_end_global_entries(&wc).is_err());
         let mut wr = ok.clone(); wr.entries[1].record_count = 2; assert!(validate_single_end_global_entries(&wr).is_err());
+    }
+
+    /// Regression for the deep-verify cross-check rejecting every valid single-end
+    /// archive over 4 GiB: `flate2::Crc::amount()` returns a `u32` and wraps at 2^32
+    /// (flate2's own doc comment says so), so `HashWriter::total_bytes()` must NOT be
+    /// derived from it. Drive more than 2^32 bytes through `HashWriter` directly (no
+    /// archive needed) and assert the count is exact, not wrapped.
+    #[test]
+    fn hash_writer_counts_past_4gib_without_wrapping() {
+        use std::io::Write;
+
+        let mut w = HashWriter::new();
+        // CRC32 is hardware-accelerated (CRC32C/SSE4.2 or ARM CRC), so 4 GiB through
+        // it takes well under a second.
+        let chunk = vec![0xABu8; 1024 * 1024]; // 1 MiB
+        let full_chunks = 4096; // 4096 * 1 MiB == 4 GiB exactly
+        for _ in 0..full_chunks {
+            w.write_all(&chunk).unwrap();
+        }
+        let remainder = vec![0xCDu8; 39];
+        w.write_all(&remainder).unwrap();
+
+        let expected: u64 = 4 * 1024 * 1024 * 1024 + 39;
+        assert_eq!(
+            w.total_bytes(),
+            expected,
+            "HashWriter must count past 2^32 bytes exactly; a count derived from \
+             flate2::Crc::amount() wraps modulo 2^32 here"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_fast_verify_walk {
+    //! Direct tests for the shared fast-verify entry walker.
+    //!
+    //! The per-mode snapshot test (`tests/verify_result_snapshot.rs`) pins what
+    //! each caller REPORTS; these pin what the walker itself does, because three
+    //! more callers land on it in later tasks and its contract is not otherwise
+    //! observable from a mode's `VerifyResult`.
+    use super::fast_verify_walk;
+    use crate::compression::chunk_directory::{
+        ChunkDirEntry, ChunkDirectory, GLOBAL_SENTINEL, StreamRole,
+    };
+    use std::io::Write;
+
+    /// Write `blob` to a temp file; entries below index into it by offset/length.
+    fn scratch(blob: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let td = tempfile::tempdir().expect("tempdir");
+        let p = td.path().join("walk.qz");
+        std::fs::File::create(&p)
+            .expect("create")
+            .write_all(blob)
+            .expect("write");
+        (td, p)
+    }
+
+    fn entry(
+        chunk_index: u32,
+        role: StreamRole,
+        offset: u64,
+        length: u64,
+        record_count: u64,
+    ) -> ChunkDirEntry {
+        ChunkDirEntry {
+            chunk_index,
+            role,
+            mate: 1,
+            codec: 1,
+            offset,
+            length,
+            record_count,
+        }
+    }
+
+    fn dir(entries: Vec<ChunkDirEntry>) -> ChunkDirectory {
+        ChunkDirectory {
+            num_reads: 0,
+            num_chunks: 1,
+            entries,
+            final_terminator_len: [1, 1],
+            fasta_wrap_width: 0,
+            fasta_max_line: 0,
+        }
+    }
+
+    /// The walker hands the decomposer the WHOLE entry plus exactly its
+    /// `[offset, offset+length)` bytes, and tallies the THIRD returned value --
+    /// not `e.length`. That third value is the whole point of the interface:
+    /// single-end counts payload bytes where paired counts whole entries, so the
+    /// convention must stay with the mode.
+    ///
+    /// `&ChunkDirEntry`, not a bare `StreamRole`: cluster's frame-parse error names
+    /// `e.offset` and its inline cross-check names `e.record_count`, so those fields
+    /// must reach the decomposer or migrating cluster would silently reword two
+    /// user-visible errors. This asserts both fields arrive, per entry.
+    #[test]
+    fn walk_passes_the_whole_entry_and_tallies_the_decomposers_own_count() {
+        let (_td, p) = scratch(b"HHHHSSSSSS");
+        let d = dir(vec![
+            entry(0, StreamRole::Headers, 0, 4, 7),
+            entry(0, StreamRole::Sequence, 4, 6, 9),
+        ]);
+        let mut seen: Vec<(StreamRole, u64, u64, Vec<u8>)> = Vec::new();
+        let mut decompose = |e: &ChunkDirEntry, bytes: &[u8]| {
+            seen.push((e.role, e.offset, e.record_count, bytes.to_vec()));
+            // record_count sums match the entries; tally deliberately != length.
+            let rc = if e.role == StreamRole::Headers { 7 } else { 9 };
+            Ok((2u32, rc as u64, bytes.len() as u64 * 10))
+        };
+        let stats = fast_verify_walk(&p, &d, false, &mut decompose).expect("walk");
+        assert_eq!(
+            seen,
+            vec![
+                (StreamRole::Headers, 0, 7, b"HHHH".to_vec()),
+                (StreamRole::Sequence, 4, 9, b"SSSSSS".to_vec()),
+            ]
+        );
+        assert_eq!(stats.blocks_verified, 4, "2 blocks per entry");
+        assert_eq!(stats.total_bytes, 100, "40 + 60, the decomposer's tally");
+    }
+
+    /// `skip_global` is a parameter, not a silent special case: paired needs the
+    /// whole-archive `ChunkDecodedSizes` global skipped (it is a bare single-end
+    /// frame, unparseable as a paired segment), reference must NOT skip it.
+    #[test]
+    fn walk_skips_the_global_entry_only_when_asked() {
+        let (_td, p) = scratch(b"HHHHGGG");
+        let d = dir(vec![
+            entry(0, StreamRole::Headers, 0, 4, 1),
+            entry(GLOBAL_SENTINEL, StreamRole::ChunkDecodedSizes, 4, 3, 1),
+        ]);
+        // `RefCell`, not a captured `&mut Vec`: the same closure is called twice,
+        // so a mutable capture would still be borrowed at the first assertion.
+        let roles: std::cell::RefCell<Vec<StreamRole>> = std::cell::RefCell::new(Vec::new());
+        let mut decompose = |e: &ChunkDirEntry, bytes: &[u8]| {
+            roles.borrow_mut().push(e.role);
+            Ok((1u32, 1u64, bytes.len() as u64))
+        };
+
+        let stats = fast_verify_walk(&p, &d, true, &mut decompose).expect("walk");
+        assert_eq!(
+            *roles.borrow(),
+            vec![StreamRole::Headers],
+            "global must be skipped"
+        );
+        assert_eq!(stats.total_bytes, 4, "the global's 3 bytes are not tallied");
+        assert_eq!(stats.blocks_verified, 1);
+
+        roles.borrow_mut().clear();
+        let stats = fast_verify_walk(&p, &d, false, &mut decompose).expect("walk");
+        assert_eq!(
+            *roles.borrow(),
+            vec![StreamRole::Headers, StreamRole::ChunkDecodedSizes],
+            "skip_global = false must visit the global too"
+        );
+        assert_eq!(stats.total_bytes, 7);
+        assert_eq!(stats.blocks_verified, 2);
+    }
+
+    /// The record-count cross-check is the walker's own guard: a footer whose
+    /// `record_count` disagrees with the sum the blocks actually carry is a forged
+    /// or corrupt directory, and every migrated mode relies on the walker to catch it.
+    #[test]
+    fn walk_rejects_a_block_record_count_sum_mismatch() {
+        let (_td, p) = scratch(b"HHHH");
+        let d = dir(vec![entry(3, StreamRole::Qual, 0, 4, 11)]);
+        let mut decompose = |_e: &ChunkDirEntry, _b: &[u8]| Ok((1u32, 10u64, 4u64));
+        let err = fast_verify_walk(&p, &d, false, &mut decompose).expect_err("must reject");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("block record_count sum 10 != 11")
+                && msg.contains("chunk 3")
+                && msg.contains("Qual"),
+            "must name the entry and both counts, got: {msg}"
+        );
+    }
+
+    /// A decomposer error propagates unchanged -- the walker must not wrap or
+    /// swallow it, because each mode's frame-parse wording is its own.
+    #[test]
+    fn walk_propagates_a_decomposer_error_verbatim() {
+        let (_td, p) = scratch(b"HHHH");
+        let d = dir(vec![entry(0, StreamRole::Sequence, 0, 4, 1)]);
+        let mut decompose =
+            |_e: &ChunkDirEntry, _b: &[u8]| -> anyhow::Result<(u32, u64, u64)> {
+                anyhow::bail!("mode-specific frame wording")
+            };
+        let err = fast_verify_walk(&p, &d, false, &mut decompose).expect_err("must reject");
+        assert_eq!(format!("{err:#}"), "mode-specific frame wording");
+    }
+
+    /// An entry whose span runs past EOF must Err, not silently short-read.
+    #[test]
+    fn walk_rejects_an_entry_that_runs_past_eof() {
+        let (_td, p) = scratch(b"HHHH");
+        let d = dir(vec![entry(0, StreamRole::Sequence, 2, 99, 1)]);
+        let mut decompose = |_e: &ChunkDirEntry, _b: &[u8]| Ok((1u32, 1u64, 1u64));
+        fast_verify_walk(&p, &d, false, &mut decompose).expect_err("must reject a short read");
     }
 }

@@ -3,21 +3,32 @@
 //! Called by compress() and decompress() in the parent module.
 
 use super::*;
+use crate::limits::FASTQ_RECORD_MAX_BYTES;
 use anyhow::Result;
 
 // ── Shared stream-building helpers ────────────────────────────────────────
 
-/// Per-record byte cap enforced by the bounded streaming encoder.
-///
-/// A single FASTQ record larger than this is rejected at compress time —
-/// the bounded decoder's per-block buffer is capped at
-/// `BSC_MAX_BLOCK_LEN = 64 MiB + 4 KiB`, and the encoder must guarantee
-/// no record exceeds that.
-pub(super) const PER_RECORD_MAX_BYTES: usize = 63 * 1024 * 1024;
+// The per-record byte cap enforced by the bounded streaming encoder is not an
+// independent number: a single FASTQ record larger than this is rejected at
+// compress time *because* the bounded decoder's per-block buffer is capped at
+// `BSC_MAX_BLOCK_LEN = 64 MiB + 4 KiB`, and the encoder must guarantee no record
+// exceeds that. That sentence used to be prose next to the constant, which
+// enforced nothing; it is now a compile error.
+//
+// This is where the assertion has to live. `crate::limits` is a sibling of
+// `compression`, so it cannot name `compression`'s private `decompress_impl`
+// module — and widening that module's visibility just to host an assertion would
+// trade a real encapsulation boundary for a check that works equally well here.
+const _: () = assert!(
+    FASTQ_RECORD_MAX_BYTES < super::decompress_impl::BSC_MAX_BLOCK_LEN,
+    "FASTQ_RECORD_MAX_BYTES must stay below BSC_MAX_BLOCK_LEN: a record larger \
+     than the bounded decoder's per-block buffer would compress fine and then be \
+     impossible to decode"
+);
 
 /// Cumulative decompressed-output cap for a per-record BSC stream decoded from
 /// an untrusted archive. A stream of `num_reads` records cannot legitimately
-/// exceed `num_reads × PER_RECORD_MAX_BYTES` (every record is capped at 63 MiB
+/// exceed `num_reads × FASTQ_RECORD_MAX_BYTES` (every record is capped at 63 MiB
 /// on encode), floored at one BSC block so tiny/empty streams still decode.
 ///
 /// This bounds a stacked-block decompression bomb on the **in-memory fallback**
@@ -27,7 +38,7 @@ pub(super) const PER_RECORD_MAX_BYTES: usize = 63 * 1024 * 1024;
 /// otherwise passes `usize::MAX`.
 pub(super) fn stream_decode_cap(num_reads: usize) -> usize {
     num_reads
-        .saturating_mul(PER_RECORD_MAX_BYTES)
+        .saturating_mul(FASTQ_RECORD_MAX_BYTES)
         .max(super::decompress_impl::BSC_MAX_BLOCK_LEN)
 }
 
@@ -42,6 +53,11 @@ pub(super) fn stream_decode_cap(num_reads: usize) -> usize {
 /// this value to reconstruct sub-chunk boundaries, so both sides reference this one
 /// const.
 const FQZCOMP_SUB_CHUNK: usize = 500_000;
+
+/// Bytes of per-sub-chunk header in an fqz quality blob: `[len u32][raw_bytes u64]`.
+/// `raw_bytes` is the exact uncompressed quality byte count for that sub-chunk and
+/// is what bounds `fqz_decompress`'s internal allocation on decode.
+const SUB_CHUNK_HEADER: usize = 4 + 8;
 
 /// Split quality strings into consecutive slices of at most `record_cap`
 /// records, fqzcomp-compress each slice independently (each gets its OWN local
@@ -103,13 +119,25 @@ pub(super) fn compress_qualities_fqzcomp_quals(qual_strs: &[&[u8]]) -> Result<Ve
     // can contain an empty (zero-length) read, so detect it here and fail with a clear,
     // actionable diagnostic. fqzcomp has no zero-length representation; such inputs must
     // use the BSC quality backend instead.
+    //
+    // `Auto` only samples chunk 0 (`chunk_has_empty_quality`), and the resolved codec is
+    // committed to the front header there, so an empty read that appears LATER still lands
+    // here — the remedy has to be one the user can actually type. It is the `--config`
+    // discriminant (`QualityCompressor` is `Deserialize_repr`, Bsc == 1), NOT the Rust
+    // path `QualityCompressor::Bsc`, which `--config` rejects as an unknown value.
+    // Cluster and reference mode pin fqzcomp in their front headers, so the remedy does
+    // not reach them; say so instead of sending those users round in a circle.
     if let Some(idx) = qual_strs.iter().position(|q| q.is_empty()) {
         anyhow::bail!(
             "fqzcomp quality codec cannot encode an empty (zero-length) quality string \
              (first at record {idx} of this block): the input contains an empty read. The \
-             context-modeled fqzcomp backend (auto-selected for lossless inputs with many \
-             reads) has no zero-length representation — recompress with the BSC quality \
-             backend (set `CompressConfig.quality_compressor = QualityCompressor::Bsc`)."
+             context-modeled fqzcomp backend has no zero-length representation, and the \
+             quality codec is committed to the front header from chunk 0, so it cannot be \
+             switched partway through. Re-run with --config '{{\"quality_compressor\": 1}}' \
+             to use the BSC quality backend, which encodes zero-length reads (add \
+             \"const_lengths\": false if the empty read also breaks constant-length \
+             framing). Note --cluster and --reference always use fqzcomp and cannot \
+             compress an input containing an empty read."
         );
     }
 
@@ -137,11 +165,19 @@ pub(super) fn compress_qualities_fqzcomp_quals(qual_strs: &[&[u8]]) -> Result<Ve
     );
 
     // Compress sub-chunks in parallel with rayon, and BSC-compress sort keys concurrently
+    // Each sub-chunk carries the exact number of quality bytes it encodes. The
+    // decoder needs it to bound `fqz_decompress`'s unbounded internal malloc: a
+    // read-count heuristic cannot do that job (it rejected valid long reads and
+    // still allowed gigabytes for a large block), so the figure is recorded here
+    // by the side that actually knows it. See `fqzcomp::decompress`.
     let (sub_chunk_blobs, sort_keys_bsc) = rayon::join(
-        || -> Result<Vec<Vec<u8>>> {
+        || -> Result<Vec<(u64, Vec<u8>)>> {
             sorted_quals
                 .par_chunks(FQZCOMP_SUB_CHUNK)
-                .map(|chunk| fqzcomp::compress(chunk, 0))
+                .map(|chunk| {
+                    let raw_bytes: u64 = chunk.iter().map(|q| q.len() as u64).sum();
+                    Ok((raw_bytes, fqzcomp::compress(chunk, 0)?))
+                })
                 .collect::<Result<Vec<_>>>()
         },
         || bsc::compress_parallel_adaptive(&sort_keys),
@@ -149,7 +185,7 @@ pub(super) fn compress_qualities_fqzcomp_quals(qual_strs: &[&[u8]]) -> Result<Ve
     let sub_chunk_blobs = sub_chunk_blobs?;
     let sort_keys_bsc = sort_keys_bsc?;
 
-    let fqzcomp_total: usize = sub_chunk_blobs.iter().map(|b| b.len()).sum();
+    let fqzcomp_total: usize = sub_chunk_blobs.iter().map(|(_, b)| b.len()).sum();
     info!(
         "fqzcomp: sort keys {} B (BSC'd), fqzcomp {} B in {} sub-chunks",
         sort_keys_bsc.len(),
@@ -157,15 +193,18 @@ pub(super) fn compress_qualities_fqzcomp_quals(qual_strs: &[&[u8]]) -> Result<Ve
         sub_chunk_blobs.len()
     );
 
-    // Pack: [num_reads][sort_keys_bsc_len][sort_keys_bsc][num_sub_chunks][sub_chunk_len, data]...
-    let mut output =
-        Vec::with_capacity(12 + sort_keys_bsc.len() + fqzcomp_total + sub_chunk_blobs.len() * 4);
+    // Pack: [num_reads][sort_keys_bsc_len][sort_keys_bsc][num_sub_chunks]
+    //       [sub_chunk_len u32, raw_bytes u64, data]...
+    let mut output = Vec::with_capacity(
+        12 + sort_keys_bsc.len() + fqzcomp_total + sub_chunk_blobs.len() * SUB_CHUNK_HEADER,
+    );
     output.extend_from_slice(&(qual_strs.len() as u32).to_le_bytes());
     output.extend_from_slice(&(sort_keys_bsc.len() as u32).to_le_bytes());
     output.extend_from_slice(&sort_keys_bsc);
     output.extend_from_slice(&(sub_chunk_blobs.len() as u32).to_le_bytes());
-    for blob in &sub_chunk_blobs {
+    for (raw_bytes, blob) in &sub_chunk_blobs {
         output.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        output.extend_from_slice(&raw_bytes.to_le_bytes());
         output.extend_from_slice(blob);
     }
 
@@ -175,7 +214,7 @@ pub(super) fn compress_qualities_fqzcomp_quals(qual_strs: &[&[u8]]) -> Result<Ve
 /// Decompress fqzcomp quality data with mean-quality unsort.
 ///
 /// Format: [num_reads: u32][sort_keys_bsc_len: u32][sort_keys_bsc]
-///         [num_sub_chunks: u32][sub_chunk_len: u32, sub_chunk_data]...
+///         [num_sub_chunks: u32][sub_chunk_len: u32, raw_bytes: u64, sub_chunk_data]...
 pub(crate) fn decompress_qualities_fqzcomp(compressed: &[u8]) -> Result<Vec<u8>> {
     use rayon::prelude::*;
 
@@ -246,18 +285,23 @@ pub(crate) fn decompress_qualities_fqzcomp(compressed: &[u8]) -> Result<Vec<u8>>
         );
     }
 
-    // Collect sub-chunk slices
+    // Collect sub-chunk slices together with the exact uncompressed byte count the
+    // encoder recorded for each.
     let mut sub_chunk_slices: Vec<&[u8]> = Vec::with_capacity(num_sub_chunks);
+    let mut sub_chunk_raw_bytes: Vec<u64> = Vec::with_capacity(num_sub_chunks);
     for i in 0..num_sub_chunks {
-        if offset + 4 > compressed.len() {
+        if offset + SUB_CHUNK_HEADER > compressed.len() {
             anyhow::bail!("fqzcomp: truncated sub-chunk {} header", i);
         }
         let chunk_len = read_le_u32(compressed, offset)? as usize;
         offset += 4;
+        let raw_bytes = u64::from_le_bytes(compressed[offset..offset + 8].try_into().unwrap());
+        offset += 8;
         if offset + chunk_len > compressed.len() {
             anyhow::bail!("fqzcomp: truncated sub-chunk {} data", i);
         }
         sub_chunk_slices.push(&compressed[offset..offset + chunk_len]);
+        sub_chunk_raw_bytes.push(raw_bytes);
         offset += chunk_len;
     }
 
@@ -276,6 +320,25 @@ pub(crate) fn decompress_qualities_fqzcomp(compressed: &[u8]) -> Result<Vec<u8>>
             FQZCOMP_SUB_CHUNK.min(num_reads - start)
         })
         .collect();
+
+    // The recorded `raw_bytes` is untrusted, so pin it to what the encoder could
+    // possibly have written: every record is capped at `FASTQ_RECORD_MAX_BYTES` on
+    // encode, so a sub-chunk cannot legitimately exceed that times its read count.
+    // Without this a forged `raw_bytes` would simply hand its own number to
+    // `fqz_decompress` as the allocation bound.
+    for (i, (&raw_bytes, &n_reads)) in sub_chunk_raw_bytes
+        .iter()
+        .zip(reads_per_sub.iter())
+        .enumerate()
+    {
+        let ceiling = (n_reads as u64).saturating_mul(FASTQ_RECORD_MAX_BYTES as u64);
+        if raw_bytes > ceiling {
+            anyhow::bail!(
+                "fqzcomp: sub-chunk {i} declares {raw_bytes} uncompressed bytes, which \
+                 exceeds the {ceiling}-byte ceiling for its {n_reads} reads (malformed)"
+            );
+        }
+    }
 
     info!(
         "fqzcomp decompress: {} sub-chunks, reads per sub: {:?}",
@@ -311,7 +374,8 @@ pub(crate) fn decompress_qualities_fqzcomp(compressed: &[u8]) -> Result<Vec<u8>>
             let sub: Vec<Result<(Vec<u8>, Vec<i32>)>> = sub_chunk_slices
                 .iter()
                 .zip(reads_per_sub.iter())
-                .map(|(data, &n_reads)| fqzcomp::decompress(data, n_reads))
+                .zip(sub_chunk_raw_bytes.iter())
+                .map(|((data, &n_reads), &raw)| fqzcomp::decompress(data, n_reads, raw as usize))
                 .collect();
             (bsc::decompress_parallel_max(sort_keys_data, num_reads), sub)
         } else {
@@ -321,7 +385,10 @@ pub(crate) fn decompress_qualities_fqzcomp(compressed: &[u8]) -> Result<Vec<u8>>
                     sub_chunk_slices
                         .par_iter()
                         .zip(reads_per_sub.par_iter())
-                        .map(|(data, &n_reads)| fqzcomp::decompress(data, n_reads))
+                        .zip(sub_chunk_raw_bytes.par_iter())
+                        .map(|((data, &n_reads), &raw)| {
+                            fqzcomp::decompress(data, n_reads, raw as usize)
+                        })
                         .collect()
                 },
             )
@@ -415,6 +482,69 @@ mod tests {
         assert!(decompress_qualities_fqzcomp(&blob).is_err());
     }
 
+    /// A read longer than 64 KiB must survive an fqz round-trip.
+    ///
+    /// The decode-side DoS bound used to be a HEURISTIC (`num_reads x 64 KiB`) with
+    /// no matching limit on the encoder, so any block whose MEAN quality length
+    /// exceeded 64 KiB compressed fine and was then refused on decode — silent data
+    /// loss for long-read (ONT / PacBio) FASTQ. The bound must be derived from what
+    /// the encoder actually wrote, not guessed from the read count.
+    #[test]
+    fn long_read_round_trips_through_fqz() {
+        let long = vec![b'I'; 70_000];
+        let quals: Vec<&[u8]> = vec![&long];
+        let blob = compress_qualities_fqzcomp_quals(&quals).expect("encode ok");
+        let raw = decompress_qualities_fqzcomp(&blob).expect("a 70 kb read must decode");
+        let mut pos = 0usize;
+        let len = read_varint(&raw, &mut pos).expect("varint");
+        assert_eq!(len, long.len(), "decoded read length");
+        assert_eq!(&raw[pos..pos + len], &long[..], "decoded quality bytes");
+    }
+
+    /// The same, mixed with short reads in one block: the long read sorts last by
+    /// mean quality, so the tail sub-chunk is dominated by it.
+    #[test]
+    fn long_and_short_reads_round_trip_together() {
+        let long = vec![b'~'; 70_000];
+        let short: Vec<Vec<u8>> = (0..64u8).map(|i| vec![b'!' + (i % 40); 100]).collect();
+        let mut quals: Vec<&[u8]> = short.iter().map(|q| q.as_slice()).collect();
+        quals.push(&long);
+        let blob = compress_qualities_fqzcomp_quals(&quals).expect("encode ok");
+        let raw = decompress_qualities_fqzcomp(&blob).expect("mixed lengths must decode");
+        let mut pos = 0usize;
+        let mut decoded: Vec<Vec<u8>> = Vec::new();
+        while pos < raw.len() {
+            let len = read_varint(&raw, &mut pos).expect("varint");
+            decoded.push(raw[pos..pos + len].to_vec());
+            pos += len;
+        }
+        assert_eq!(decoded.len(), quals.len());
+        for (i, (got, want)) in decoded.iter().zip(quals.iter()).enumerate() {
+            assert_eq!(got.as_slice(), *want, "record {i} mismatch");
+        }
+    }
+
+    /// The bound must still REJECT a blob that claims more output than the encoder
+    /// could have written. Without this the fix would just be "remove the guard".
+    #[test]
+    fn fqz_decode_rejects_a_blob_claiming_more_than_it_stored() {
+        let quals: Vec<&[u8]> = vec![b"IIIIIIIIII"];
+        let mut blob = compress_qualities_fqzcomp_quals(&quals).expect("encode ok");
+        // Locate the sub-chunk table and inflate the declared uncompressed size to a
+        // multi-gigabyte value; the decoder must refuse rather than let htscodecs
+        // malloc it.
+        let sort_keys_len = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
+        let table = 8 + sort_keys_len + 4; // after num_reads, sort keys, num_sub_chunks
+        let declared = table + 4; // after this sub-chunk's compressed length
+        blob[declared..declared + 8].copy_from_slice(&(4u64 << 30).to_le_bytes());
+        let err = decompress_qualities_fqzcomp(&blob)
+            .expect_err("an inflated declared size must be rejected");
+        assert!(
+            err.to_string().contains("exceeds") || err.to_string().contains("bound"),
+            "expected a bound error, got: {err}"
+        );
+    }
+
     #[test]
     fn empty_quality_record_reports_clear_actionable_error() {
         // htscodecs' fqz encoder rejects any record with len <= 0 (returns NULL).
@@ -432,6 +562,21 @@ mod tests {
         assert!(
             !err.contains("returned NULL"),
             "must not surface the opaque htscodecs NULL error, got: {err}"
+        );
+        // The remedy must be one a CLI user can actually type. `QualityCompressor` is
+        // `Deserialize_repr`, so `--config` takes the discriminant (Bsc == 1), NOT the
+        // name — an error naming `QualityCompressor::Bsc` sends the user to a spelling
+        // `--config` rejects. Verified end-to-end: that config round-trips a FASTQ whose
+        // empty read lands past chunk 0 byte-identically.
+        assert!(
+            err.contains("--config") && err.contains("\"quality_compressor\": 1"),
+            "the error must name the typeable CLI remedy, got: {err}"
+        );
+        // Cluster and reference mode pin fqzcomp, so the remedy does not apply there and
+        // the message must say so rather than sending those users in a circle.
+        assert!(
+            err.contains("--cluster") && err.contains("--reference"),
+            "the error must state that --cluster/--reference cannot use this remedy, got: {err}"
         );
     }
 

@@ -1,4 +1,5 @@
 use crate::compression::streams::NUM_STREAMS;
+use crate::limits::MAX_COMPRESSED_SAM_HEADER_BYTES;
 use anyhow::Result;
 use std::io::{Read, Write};
 
@@ -31,7 +32,7 @@ pub const ARCHIVE_MAGIC: [u8; 2] = *b"BZ";
 // v13 body layout is incompatible with v12. The reader rejects any version !=
 // ARCHIVE_VERSION, so old v12 archives fail with a clear version error rather
 // than silently misparsing the shorter header (re-compress them with current bz).
-pub const ARCHIVE_VERSION: u8 = 13;
+pub const ARCHIVE_VERSION: u8 = 14;
 
 /// Flags for the archive header.
 pub const FLAG_CONSENSUS_DELTA: u8 = 0x01;
@@ -49,6 +50,18 @@ pub struct ArchiveHeader {
 
 impl ArchiveHeader {
     pub fn write_to<W: Write>(&self, w: &mut W) -> Result<()> {
+        // The ENCODE TWIN of the identical cap in `read_from`: refusing here means
+        // the writer can never emit a header its own reader is required to reject.
+        // First, before a single byte goes out, so a refusal leaves no partial
+        // archive behind for a caller that reports the error and keeps going.
+        if self.sam_header_compressed.len() > MAX_COMPRESSED_SAM_HEADER_BYTES {
+            anyhow::bail!(
+                "Compressed SAM header size {} exceeds limit ({} MB)",
+                self.sam_header_compressed.len(),
+                MAX_COMPRESSED_SAM_HEADER_BYTES / (1024 * 1024)
+            );
+        }
+
         // Magic + version + reserved
         w.write_all(&ARCHIVE_MAGIC)?;
         w.write_all(&[ARCHIVE_VERSION])?;
@@ -107,15 +120,15 @@ impl ArchiveHeader {
         r.read_exact(&mut buf4)?;
         let num_chunks = u32::from_le_bytes(buf4);
 
-        // SAM header compressed (with size limit to prevent OOM on malicious input)
-        const MAX_COMPRESSED_HEADER: usize = 100 * 1024 * 1024; // 100 MB
+        // SAM header compressed (with size limit to prevent OOM on malicious input).
+        // The decompressed twin of this cap is `limits::MAX_SAM_HEADER_BYTES`.
         r.read_exact(&mut buf4)?;
         let sam_len = u32::from_le_bytes(buf4) as usize;
-        if sam_len > MAX_COMPRESSED_HEADER {
+        if sam_len > MAX_COMPRESSED_SAM_HEADER_BYTES {
             anyhow::bail!(
                 "Compressed SAM header size {} exceeds limit ({} MB)",
                 sam_len,
-                MAX_COMPRESSED_HEADER / (1024 * 1024)
+                MAX_COMPRESSED_SAM_HEADER_BYTES / (1024 * 1024)
             );
         }
         let mut sam_header_compressed = vec![0u8; sam_len];
@@ -130,6 +143,44 @@ impl ArchiveHeader {
             sam_header_compressed,
         })
     }
+}
+
+/// Build the compressed SAM-header blob that goes into [`ArchiveHeader`].
+///
+/// Both encode paths (single-process and NUMA part-0) built this payload with the
+/// same five lines; sharing them means the layout can only be changed in one place.
+pub fn compress_sam_header(header_raw: &[u8], ref_dict_bytes: &[u8]) -> Result<Vec<u8>> {
+    let header_raw_len = u32::try_from(header_raw.len())
+        .map_err(|_| anyhow::anyhow!("SAM header too large ({} bytes)", header_raw.len()))?;
+    let payload_len = 4usize
+        .saturating_add(header_raw.len())
+        .saturating_add(ref_dict_bytes.len());
+
+    // The ENCODE TWIN of `decompress_sam_header`'s MAX_SAM_HEADER_BYTES cap.
+    // Without it the encoder can compress a header the decoder is required to
+    // refuse, producing an archive that compresses with exit 0 and cannot be read
+    // back -- the same defect shape as the chunk-stream caps above.
+    //
+    // This is the cap that actually bites: a SAM header compresses well, so a
+    // header far over this limit still lands under the COMPRESSED cap enforced in
+    // `write_to`. Measured on the whole payload because that is what the decoder
+    // decompresses, and checked before the payload is built so an oversized header
+    // costs neither the copy nor the BSC pass.
+    if payload_len > crate::limits::MAX_SAM_HEADER_BYTES {
+        anyhow::bail!(
+            "SAM header + reference dictionary is {} bytes, over the {} byte limit a \
+             decoder will accept ({} MiB); the archive would not be readable",
+            payload_len,
+            crate::limits::MAX_SAM_HEADER_BYTES,
+            crate::limits::MAX_SAM_HEADER_BYTES / (1024 * 1024)
+        );
+    }
+
+    let mut header_payload = Vec::with_capacity(payload_len);
+    header_payload.extend_from_slice(&header_raw_len.to_le_bytes());
+    header_payload.extend_from_slice(header_raw);
+    header_payload.extend_from_slice(ref_dict_bytes);
+    qz_lib::compression::bsc::compress_parallel(&header_payload)
 }
 
 /// Per-chunk flag: quality stream uses fqz encoding.
@@ -151,7 +202,19 @@ pub struct ChunkHeader {
     /// — i.e. proves the chunk round-trips, which the compressed-payload CRC
     /// above does not.
     pub content_crc32: u32,
+    /// COMPRESSED length of each stream's payload, used to slice the chunk body.
     pub stream_sizes: [u32; NUM_STREAMS],
+    /// RAW (uncompressed) length of each stream.
+    ///
+    /// This is what bounds decompression. The old bound was a heuristic --
+    /// `num_records * 64 KiB`, floored at 64 MiB -- with NO encode-side twin, so the
+    /// encoder happily wrote streams the decoder then refused to read: 150 kb ONT/HiFi
+    /// reads overflow `64 KiB per record` immediately, and the archive was undecodable
+    /// with `bz compress` having exited 0. Recording the true size makes the guard both
+    /// correct for long reads and TIGHTER against a decompression bomb, since it no
+    /// longer has to leave headroom for a guess. `u64` because a chunk's raw stream can
+    /// exceed 4 GiB at large chunk sizes.
+    pub raw_stream_sizes: [u64; NUM_STREAMS],
 }
 
 impl ChunkHeader {
@@ -161,6 +224,9 @@ impl ChunkHeader {
         w.write_all(&self.crc32.to_le_bytes())?;
         w.write_all(&self.content_crc32.to_le_bytes())?;
         for &size in &self.stream_sizes {
+            w.write_all(&size.to_le_bytes())?;
+        }
+        for &size in &self.raw_stream_sizes {
             w.write_all(&size.to_le_bytes())?;
         }
         Ok(())
@@ -187,12 +253,20 @@ impl ChunkHeader {
             *size = u32::from_le_bytes(buf4);
         }
 
+        let mut buf8 = [0u8; 8];
+        let mut raw_stream_sizes = [0u64; NUM_STREAMS];
+        for size in &mut raw_stream_sizes {
+            r.read_exact(&mut buf8)?;
+            *size = u64::from_le_bytes(buf8);
+        }
+
         Ok(Self {
             num_records,
             chunk_flags,
             crc32,
             content_crc32,
             stream_sizes,
+            raw_stream_sizes,
         })
     }
 }
@@ -202,10 +276,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn current_archive_version_is_13() {
-        // Bumped from 12 when the zstd backend (and its two header bytes) was
-        // removed; the v13 header layout is incompatible with v12.
-        assert_eq!(ARCHIVE_VERSION, 13);
+    fn current_archive_version_is_14() {
+        // 12 -> 13 when the zstd backend (and its two header bytes) was removed.
+        // 13 -> 14 when the chunk header gained `raw_stream_sizes`, which is what
+        // bounds decompression; the layout is incompatible with v13.
+        assert_eq!(ARCHIVE_VERSION, 14);
     }
 
     #[test]
@@ -221,6 +296,59 @@ mod tests {
             err.to_string()
                 .contains("Unsupported BZ archive version 12"),
             "expected version-rejection error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn compress_sam_header_refuses_a_payload_the_decoder_would_refuse() {
+        // ENCODE TWIN of `decompress_sam_header`'s MAX_SAM_HEADER_BYTES cap.
+        // Without this the encoder compresses a header the reader is REQUIRED to
+        // refuse: `bz compress` exits 0 and no `bz decompress` can read the result.
+        // A SAM header compresses well, so this is the cap that actually bites --
+        // a 600 MiB header of contig lines lands well under the 100 MB COMPRESSED
+        // cap and is still undecodable.
+        //
+        // The decoder caps the whole payload (4-byte length prefix + header + ref
+        // dict), not just the header, so the encoder must measure the same thing.
+        // The vec is never touched before the size check rejects it, so this stays
+        // a lazily-mapped allocation rather than 512 MiB of resident memory.
+        let over = vec![0u8; crate::limits::MAX_SAM_HEADER_BYTES];
+        let err = compress_sam_header(&over, &[0u8; 8]).unwrap_err();
+        assert!(
+            err.to_string().contains("SAM header"),
+            "expected a SAM-header size refusal, got: {err}"
+        );
+
+        // And the ref dict counts toward the same budget: a header that fits alone
+        // must still be refused once the dict pushes the payload over.
+        let head = vec![0u8; crate::limits::MAX_SAM_HEADER_BYTES - 64];
+        let dict = vec![0u8; 128];
+        assert!(
+            compress_sam_header(&head, &dict).is_err(),
+            "the ref dict must count toward the payload cap, not be measured separately"
+        );
+    }
+
+    #[test]
+    fn write_to_refuses_a_compressed_header_read_from_would_refuse() {
+        // ENCODE TWIN of `read_from`'s MAX_COMPRESSED_SAM_HEADER_BYTES cap, placed
+        // in `write_to` so it mirrors the reader exactly and cannot be bypassed by
+        // constructing an ArchiveHeader some other way.
+        let header = ArchiveHeader {
+            flags: 0,
+            num_records: 0,
+            num_chunks: 0,
+            sam_header_compressed: vec![0u8; crate::limits::MAX_COMPRESSED_SAM_HEADER_BYTES + 1],
+        };
+        let mut sink = Vec::new();
+        let err = header.write_to(&mut sink).unwrap_err();
+        assert!(
+            err.to_string().contains("Compressed SAM header"),
+            "expected a compressed-header size refusal, got: {err}"
+        );
+        assert!(
+            sink.is_empty(),
+            "write_to must refuse BEFORE emitting a partial header"
         );
     }
 }

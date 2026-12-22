@@ -1,6 +1,7 @@
 use qz_lib::cli::{
     AdvancedOptions, CompressConfig, DecompressConfig, QualityCompressor, QualityMode,
 };
+use roundtrip_oracle::{Fidelity, assert_roundtrip};
 use std::fs;
 use tempfile::TempDir;
 
@@ -10,9 +11,14 @@ const MULTI_READ_DATA: &str = "\
 @read2\nTGCATGCATGCATGCA\n+\nHHHHHHHHHHHHHHHH\n\
 @read3\nAAAACCCCGGGGTTTT\n+\nBBBBBBBBBBBBBBBB\n";
 
-/// Roundtrip helper: compress with given config overrides, decompress, assert exact match.
-/// Returns (original, decompressed) content for tests that need custom assertions.
-fn roundtrip(test_data: &str, config_fn: impl FnOnce(&mut CompressConfig)) -> (String, String) {
+/// Roundtrip helper: compress with given config overrides, decompress, and return the
+/// (original, decompressed) RAW BYTES. Bytes, not `String`s: the terminator that a
+/// `str::lines()` comparison cannot see is exactly what these tests must be able to
+/// compare.
+fn roundtrip_bytes(
+    test_data: &str,
+    config_fn: impl FnOnce(&mut CompressConfig),
+) -> (Vec<u8>, Vec<u8>) {
     let temp_dir = TempDir::new().unwrap();
     let temp_path = temp_dir.path().to_path_buf();
 
@@ -40,20 +46,34 @@ fn roundtrip(test_data: &str, config_fn: impl FnOnce(&mut CompressConfig)) -> (S
     ))
     .unwrap();
 
-    let original = fs::read_to_string(&input_fastq).unwrap();
-    let decompressed = fs::read_to_string(&output_fastq).unwrap();
+    let original = fs::read(&input_fastq).unwrap();
+    let decompressed = fs::read(&output_fastq).unwrap();
     (original, decompressed)
 }
 
-/// Roundtrip helper that asserts exact line-by-line match.
+/// Same roundtrip, decoded as UTF-8, for the tests that INSPECT the output
+/// (`contains`, header counts) rather than compare it against the input.
+fn roundtrip(test_data: &str, config_fn: impl FnOnce(&mut CompressConfig)) -> (String, String) {
+    let (original, decompressed) = roundtrip_bytes(test_data, config_fn);
+    (
+        String::from_utf8(original).expect("input FASTQ is UTF-8"),
+        String::from_utf8(decompressed).expect("decoded FASTQ is UTF-8"),
+    )
+}
+
+/// Roundtrip helper asserting the shared oracle's strongest level: every byte of
+/// the decoded stream, line terminators and final newline included.
+///
+/// (It used to compare `original.lines()` against `decompressed.lines()`, which
+/// silently accepts `\r\n` becoming `\n` and a dropped final newline.)
 fn roundtrip_exact(test_data: &str, config_fn: impl FnOnce(&mut CompressConfig)) {
-    let (original, decompressed) = roundtrip(test_data, config_fn);
-    let orig_lines: Vec<&str> = original.lines().collect();
-    let decomp_lines: Vec<&str> = decompressed.lines().collect();
-    assert_eq!(orig_lines.len(), decomp_lines.len(), "line count mismatch");
-    for (i, (o, d)) in orig_lines.iter().zip(decomp_lines.iter()).enumerate() {
-        assert_eq!(o, d, "mismatch at line {}", i);
-    }
+    let (original, decompressed) = roundtrip_bytes(test_data, config_fn);
+    assert_roundtrip(
+        "qz single-end, lossless quality",
+        Fidelity::ByteExact,
+        &original,
+        &decompressed,
+    );
 }
 
 /// Helper to create default DecompressConfig
@@ -207,6 +227,74 @@ fn test_corrupt_archive_does_not_destroy_existing_output() {
     assert_eq!(fs::read_to_string(&out).unwrap(), "PRESERVE ME");
 }
 
+/// Wrapped (multi-line) FASTA — the standard form: every reference genome is wrapped at
+/// 60 or 70 columns. Decode used to reflow every sequence onto ONE line, so a 62-byte file
+/// came back as 59 with compress exiting 0. The v5 footer now carries the wrap width.
+///
+/// The shapes here are the ones that broke earlier designs:
+///   * `short_first` — the first record is SHORTER than the wrap width, so it looks
+///     unwrapped. This is why the width cannot live in the front header, which is written
+///     before any record is read and can only consult a peek of record 1.
+///   * `exact` — the last line is exactly the wrap width, so `div_ceil` must not invent a
+///     trailing empty line.
+///   * `no_sequence` — a header followed straight by the next header. The header's own
+///     terminator ends the record; emitting an empty sequence line added a byte.
+///   * `crlf` — the wrap interacts with the two-byte line ending and the size table.
+///   * `unterminated` — wrapping plus the final-terminator rule in one file.
+#[test]
+fn wrapped_fasta_round_trips_byte_identically() {
+    for (name, data) in [
+        ("wrapped", ">seq1 desc\nACGTACGTAC\nGTACGTACGT\nACGT\n>seq2\nTTTTGGGGCC\nCCAAAA\n"),
+        ("flat", ">seq1\nACGTACGTACGTACGTACGT\n>seq2\nTTTTGGGGCCCCAAAA\n"),
+        ("short_first", ">short\nACGT\n>long\nAAAAAAAAAA\nCCCCCCCCCC\nGG\n"),
+        ("exact", ">a\nAAAAAAAAAA\nCCCCCCCCCC\n"),
+        ("no_sequence", ">empty\n>b\nAAAAAAAAAA\nCC\n"),
+        ("crlf", ">a\r\nAAAAAAAAAA\r\nCC\r\n"),
+        ("unterminated", ">a\nAAAAAAAAAA\nCC"),
+    ] {
+        let (input, output) = roundtrip_bytes(data, |c| {
+            c.fasta = true;
+        });
+        assert_eq!(
+            input, output,
+            "[{name}] wrapped FASTA must round-trip byte for byte (in {} bytes, out {})",
+            input.len(),
+            output.len()
+        );
+    }
+}
+
+/// FASTA qz cannot reproduce is REFUSED, not silently reflowed. One wrap width is stored
+/// per archive, so anything that needs more than one is rejected at ingestion.
+///
+/// The controls above matter as much: a fix that refused everything would pass this test.
+#[test]
+fn fasta_that_cannot_be_reproduced_is_refused() {
+    for (name, data, want) in [
+        ("irregular", ">a\nAAAAAAAAAA\nCCCC\nGGGGGGGGGG\n", "not uniformly wrapped"),
+        ("mixed_widths", ">a\nAAAAAAAAAA\nCC\n>b\nGGGGG\nTT\n", "mixed wrap widths"),
+        ("late_long_line", ">a\nAAAAA\nCC\n>b\nGGGGGGGGGGGG\n", "wrap width"),
+        ("blank_sequence_line", ">a\nAAAAA\nCC\n>b\n\nGG\n", "empty sequence line"),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let input = temp.path().join("in.fa");
+        fs::write(&input, data).unwrap();
+        let mut cfg = CompressConfig {
+            input: vec![input],
+            output: temp.path().join("out.qz"),
+            working_dir: temp.path().to_path_buf(),
+            threads: 1,
+            force: true,
+            ..CompressConfig::default()
+        };
+        cfg.fasta = true;
+        let err = qz_lib::compression::compress(&cfg)
+            .expect_err(&format!("[{name}] must be refused, not silently reflowed"))
+            .to_string();
+        assert!(err.contains(want), "[{name}] wrong refusal: {err}");
+    }
+}
+
 #[test]
 fn test_fasta_roundtrip_byte_exact() {
     // FASTA input must round-trip byte-exact as FASTA (no quality lines).
@@ -279,6 +367,118 @@ fn test_large_fasta_roundtrip() {
     );
 }
 
+/// Regression: `qz merge` folding `fasta_max_line` across shards.
+///
+/// A wrapped FASTA archive's `parse` requires `fasta_max_line == fasta_wrap_width` (see
+/// the field doc on `ChunkDirectory::fasta_max_line`). `merge_single_core` used to write
+/// the merged directory with `fasta_max_line` hardcoded to `0` instead of folded from the
+/// shards, so a merge of two wrap-width-4 FASTA shards produced `fasta_wrap_width: 4,
+/// fasta_max_line: 0` — an archive `merge` happily wrote (exit 0) that its own `parse`
+/// then refused to decode. Both shards below have variable per-record sequence lengths
+/// (9 vs 6 bases, 10 vs 7 bases) so const-length framing stays off; if the two shards
+/// disagreed on framing instead, merge would refuse earlier for an unrelated reason
+/// ("incompatible archive configs (front headers differ)"), which would not exercise
+/// this bug at all.
+#[test]
+fn merging_two_equally_wrapped_fasta_shards_produces_a_decodable_archive() {
+    let temp = TempDir::new().unwrap();
+    let tp = temp.path().to_path_buf();
+
+    let shard1 = ">a\nACGT\nACGT\nA\n>b\nACGT\nAC\n";
+    let shard2 = ">c\nACGT\nACGT\nAC\n>d\nACGT\nACG\n";
+
+    let compress_fasta = |data: &str, name: &str| -> std::path::PathBuf {
+        let input = tp.join(format!("{name}.fa"));
+        fs::write(&input, data).unwrap();
+        let archive = tp.join(format!("{name}.qz"));
+        let mut cfg = CompressConfig {
+            input: vec![input],
+            output: archive.clone(),
+            working_dir: tp.clone(),
+            threads: 1,
+            force: true,
+            ..CompressConfig::default()
+        };
+        cfg.fasta = true;
+        qz_lib::compression::compress(&cfg).unwrap();
+        archive
+    };
+
+    let s1 = compress_fasta(shard1, "s1");
+    let s2 = compress_fasta(shard2, "s2");
+
+    let merged = tp.join("merged.qz");
+    qz_lib::compression::merge_single_end_archives_to_path(&[s1, s2], &merged, true)
+        .expect("merge itself must succeed");
+
+    let output = tp.join("merged_out.fa");
+    qz_lib::compression::decompress(&decompress_args(merged, output.clone(), tp.clone()))
+        .expect("merged archive must be decodable, not just mergeable");
+
+    let mut expected = shard1.as_bytes().to_vec();
+    expected.extend_from_slice(shard2.as_bytes());
+    let actual = fs::read(&output).unwrap();
+    assert_eq!(
+        expected, actual,
+        "merged archive must decode to shard1 ++ shard2 byte-for-byte"
+    );
+}
+
+/// The behaviour this branch exists to add: a zero-width shard (no record in it ever
+/// wrapped) adopting a wrapped shard's width, rather than being refused outright — see
+/// `common_fasta_layout`'s doc on `ChunkDirectory::fasta_max_line`.
+///
+/// The sibling test above only covers two shards that already agree on a non-zero width;
+/// it cannot exercise the width-0-adopts-W path at all. Both shards below have variable
+/// per-record sequence lengths (3 vs 2 bases, 9 vs 6 bases) so const-length framing stays
+/// off; if the two shards disagreed on framing instead, merge would refuse earlier for an
+/// unrelated reason ("incompatible archive configs (front headers differ)"), which would
+/// not exercise this path at all.
+#[test]
+fn merging_a_flat_shard_into_a_wrapped_one_adopts_the_width_losslessly() {
+    let temp = TempDir::new().unwrap();
+    let tp = temp.path().to_path_buf();
+
+    let shard1 = ">a\nACG\n>b\nAC\n";
+    let shard2 = ">c\nACGT\nACGT\nA\n>d\nACGT\nAC\n";
+
+    let compress_fasta = |data: &str, name: &str| -> std::path::PathBuf {
+        let input = tp.join(format!("{name}.fa"));
+        fs::write(&input, data).unwrap();
+        let archive = tp.join(format!("{name}.qz"));
+        let mut cfg = CompressConfig {
+            input: vec![input],
+            output: archive.clone(),
+            working_dir: tp.clone(),
+            threads: 1,
+            force: true,
+            ..CompressConfig::default()
+        };
+        cfg.fasta = true;
+        qz_lib::compression::compress(&cfg).unwrap();
+        archive
+    };
+
+    let s1 = compress_fasta(shard1, "s1");
+    let s2 = compress_fasta(shard2, "s2");
+
+    let merged = tp.join("merged.qz");
+    qz_lib::compression::merge_single_end_archives_to_path(&[s1, s2], &merged, true)
+        .expect("merge itself must succeed");
+
+    let output = tp.join("merged_out.fa");
+    qz_lib::compression::decompress(&decompress_args(merged, output.clone(), tp.clone()))
+        .expect("merged archive must be decodable, not just mergeable");
+
+    let mut expected = shard1.as_bytes().to_vec();
+    expected.extend_from_slice(shard2.as_bytes());
+    let actual = fs::read(&output).unwrap();
+    assert_eq!(
+        expected, actual,
+        "merged archive must decode to shard1 ++ shard2 byte-for-byte"
+    );
+}
+
 #[test]
 fn test_compress_decompress_roundtrip() {
     let temp_dir = TempDir::new().unwrap();
@@ -310,17 +510,12 @@ fn test_compress_decompress_roundtrip() {
 
     assert!(output_fastq.exists());
 
-    let original = fs::read_to_string(&input_fastq).unwrap();
-    let decompressed = fs::read_to_string(&output_fastq).unwrap();
-
-    let original_lines: Vec<&str> = original.lines().collect();
-    let decompressed_lines: Vec<&str> = decompressed.lines().collect();
-
-    assert_eq!(original_lines.len(), decompressed_lines.len());
-
-    for (orig, decomp) in original_lines.iter().zip(decompressed_lines.iter()) {
-        assert_eq!(orig.trim(), decomp.trim());
-    }
+    assert_roundtrip(
+        "qz single-end, default options",
+        Fidelity::ByteExact,
+        &fs::read(&input_fastq).unwrap(),
+        &fs::read(&output_fastq).unwrap(),
+    );
 }
 
 #[test]
@@ -391,10 +586,10 @@ fn test_decompress_no_quality() {
     .unwrap();
 
     let content = fs::read_to_string(&output_fastq).unwrap();
-    // no_quality discards quality: the 4-line FASTQ shape is preserved with the
-    // sequence intact and an EMPTY quality line (matches assemble_fastq_record's
-    // QualityInput::None canonical output). The original quality must be gone.
-    assert_eq!(content, "@read1\nACGTACGT\n+\n\n");
+    // Discarding quality changes the OUTPUT FORMAT: a FASTQ quality line must match
+    // its sequence length, so a quality-less record cannot be valid FASTQ. The archive
+    // is written as FASTA and decodes to '>id' + sequence, two lines.
+    assert_eq!(content, ">read1\nACGTACGT\n");
     assert!(!content.contains("IIIIIIII"));
 }
 
@@ -577,26 +772,14 @@ fn test_illumina_binning_roundtrip() {
     .unwrap();
 
     assert!(output_fastq.exists());
-    let content = fs::read_to_string(&output_fastq).unwrap();
-    // Sequence must survive intact
-    assert!(
-        content.contains("ACGTACGT"),
-        "sequence missing from illumina-binned output"
-    );
-    // Header must survive
-    assert!(
-        content.contains("@read1"),
-        "header missing from illumina-binned output"
-    );
-    // Quality must be present (binned, not identical, but same length as sequence)
-    let lines: Vec<&str> = content.lines().collect();
-    assert_eq!(lines.len(), 4, "expected 4 lines in output FASTQ");
-    assert_eq!(
-        lines[1].len(),
-        lines[3].len(),
-        "quality length ({}) must match sequence length ({})",
-        lines[3].len(),
-        lines[1].len()
+    // Illumina binning is lossy on QUALITY ONLY: the header, the sequence, the
+    // separator and every line terminator still owe byte-exactness, and the
+    // binned quality still owes its original length.
+    assert_roundtrip(
+        "qz single-end, QualityMode::IlluminaBin",
+        Fidelity::LossyQuality,
+        &fs::read(&input_fastq).unwrap(),
+        &fs::read(&output_fastq).unwrap(),
     );
 }
 
@@ -631,25 +814,12 @@ fn test_binary_quality_roundtrip() {
     .unwrap();
 
     assert!(output_fastq.exists());
-    let content = fs::read_to_string(&output_fastq).unwrap();
-    // Sequence and header must survive intact
-    assert!(
-        content.contains("ACGTACGT"),
-        "sequence missing from binary quality output"
-    );
-    assert!(
-        content.contains("@read1"),
-        "header missing from binary quality output"
-    );
-    // Quality must be present and same length as sequence
-    let lines: Vec<&str> = content.lines().collect();
-    assert_eq!(lines.len(), 4, "expected 4 lines in output FASTQ");
-    assert_eq!(
-        lines[1].len(),
-        lines[3].len(),
-        "quality length ({}) must match sequence length ({})",
-        lines[3].len(),
-        lines[1].len()
+    // Binary quality is lossy on QUALITY ONLY — same contract as IlluminaBin.
+    assert_roundtrip(
+        "qz single-end, QualityMode::Binary",
+        Fidelity::LossyQuality,
+        &fs::read(&input_fastq).unwrap(),
+        &fs::read(&output_fastq).unwrap(),
     );
 }
 
@@ -839,34 +1009,12 @@ fn test_fqzcomp_quality_roundtrip() {
 
     assert!(output_fastq.exists());
 
-    let original = fs::read_to_string(&input_fastq).unwrap();
-    let decompressed = fs::read_to_string(&output_fastq).unwrap();
-
-    let original_lines: Vec<&str> = original.lines().collect();
-    let decompressed_lines: Vec<&str> = decompressed.lines().collect();
-
-    assert_eq!(
-        original_lines.len(),
-        decompressed_lines.len(),
-        "Line count mismatch: expected {}, got {}",
-        original_lines.len(),
-        decompressed_lines.len()
+    assert_roundtrip(
+        "qz single-end, fqzcomp quality codec",
+        Fidelity::ByteExact,
+        &fs::read(&input_fastq).unwrap(),
+        &fs::read(&output_fastq).unwrap(),
     );
-
-    for (i, (orig, decomp)) in original_lines
-        .iter()
-        .zip(decompressed_lines.iter())
-        .enumerate()
-    {
-        assert_eq!(
-            orig.trim(),
-            decomp.trim(),
-            "Line {} mismatch:\n  original:     {:?}\n  decompressed: {:?}",
-            i,
-            orig,
-            decomp
-        );
-    }
 }
 
 #[test]
@@ -1029,15 +1177,12 @@ fn test_sequence_hints_roundtrip() {
 
     assert!(output_fastq.exists());
 
-    let original = fs::read_to_string(&input_fastq).unwrap();
-    let decompressed = fs::read_to_string(&output_fastq).unwrap();
-
-    let orig_lines: Vec<&str> = original.lines().collect();
-    let decomp_lines: Vec<&str> = decompressed.lines().collect();
-    assert_eq!(orig_lines.len(), decomp_lines.len());
-    for (orig, decomp) in orig_lines.iter().zip(decomp_lines.iter()) {
-        assert_eq!(orig.trim(), decomp.trim());
-    }
+    assert_roundtrip(
+        "qz single-end, sequence hints (encoding type 4)",
+        Fidelity::ByteExact,
+        &fs::read(&input_fastq).unwrap(),
+        &fs::read(&output_fastq).unwrap(),
+    );
 }
 
 #[test]
@@ -1086,15 +1231,12 @@ fn test_rc_canon_roundtrip() {
 
     assert!(output_fastq.exists());
 
-    let original = fs::read_to_string(&input_fastq).unwrap();
-    let decompressed = fs::read_to_string(&output_fastq).unwrap();
-
-    let orig_lines: Vec<&str> = original.lines().collect();
-    let decomp_lines: Vec<&str> = decompressed.lines().collect();
-    assert_eq!(orig_lines.len(), decomp_lines.len(), "line count mismatch");
-    for (i, (orig, decomp)) in orig_lines.iter().zip(decomp_lines.iter()).enumerate() {
-        assert_eq!(orig.trim(), decomp.trim(), "mismatch at line {}", i);
-    }
+    assert_roundtrip(
+        "qz single-end, rc_canon (encoding type 6)",
+        Fidelity::ByteExact,
+        &fs::read(&input_fastq).unwrap(),
+        &fs::read(&output_fastq).unwrap(),
+    );
 }
 
 #[test]
@@ -1184,15 +1326,13 @@ fn test_ultra_roundtrip() {
     .unwrap();
     assert!(output_fastq.exists());
 
-    // Ultra preserves original order — verify exact match
-    let original = fs::read_to_string(&input_fastq).unwrap();
-    let decompressed = fs::read_to_string(&output_fastq).unwrap();
-    let orig_lines: Vec<&str> = original.lines().collect();
-    let decomp_lines: Vec<&str> = decompressed.lines().collect();
-    assert_eq!(orig_lines.len(), decomp_lines.len(), "line count mismatch");
-    for (i, (o, d)) in orig_lines.iter().zip(decomp_lines.iter()).enumerate() {
-        assert_eq!(o, d, "mismatch at line {}", i);
-    }
+    // Ultra preserves original order, so it owes a byte-exact stream.
+    assert_roundtrip(
+        "qz single-end, ultra (encoding type 10)",
+        Fidelity::ByteExact,
+        &fs::read(&input_fastq).unwrap(),
+        &fs::read(&output_fastq).unwrap(),
+    );
 }
 
 /// Ultra's reorder-local path stores each chunk's sequence stream in BSC blocks
@@ -1630,9 +1770,13 @@ fn test_paired_public_dispatch_is_v5_and_roundtrips() {
     assert_eq!(&b[0..2], b"QZ");
     assert_eq!(b[2], 5, "paired archive must be v5");
     assert_eq!(b[3], 1, "v5 archive_type must be 1 (paired)");
-    assert_eq!(&b[b.len() - 8..], b"QZFOOTR1", "missing v5 footer magic");
-    assert!(qz_lib::compression::is_paired_archive(&out).unwrap());
-    assert!(!qz_lib::compression::is_reference_archive(&out).unwrap());
+    assert_eq!(&b[b.len() - 8..], &qz_lib::compression::v5_layout::FOOTER_MAGIC, "missing v5 footer magic");
+    // One classifier, one answer: `Paired` is not `PairedRef`, so this single
+    // assertion carries both facts the two predicates used to state separately.
+    assert_eq!(
+        qz_lib::compression::ArchiveKind::of(&out).unwrap(),
+        Some(qz_lib::compression::ArchiveKind::Paired)
+    );
 
     // Decompress to a prefix; both mates must be byte-identical.
     let prefix = tp.join("dec");
@@ -2083,12 +2227,17 @@ fn test_bounded_streaming_no_quality() {
     })
     .unwrap();
     let decoded = std::fs::read_to_string(decoded_path).unwrap();
+    // Quality-less archives decode as FASTA ('>' sigil, no '+'/quality lines).
     for i in 0..200 {
         assert!(
-            decoded.contains(&format!("@r{i}\nACGTACGTACGTACGT\n")),
+            decoded.contains(&format!(">r{i}\nACGTACGTACGTACGT\n")),
             "missing record {i}"
         );
     }
+    assert!(
+        !decoded.contains("\n+\n"),
+        "FASTA output must carry no '+' line"
+    );
 }
 
 /// A FASTQ record with a >63 MiB sequence must be rejected at compress time:
@@ -2127,7 +2276,6 @@ fn test_bounded_streaming_oversized_record_rejected() {
 // ---------------------------------------------------------------------------
 // Task 21: Memory + first-record latency tests (Linux-only)
 // ---------------------------------------------------------------------------
-
 
 #[test]
 #[cfg(target_os = "linux")]
@@ -2433,6 +2581,368 @@ proptest::proptest! {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Generated FASTQ shapes — the ones that have actually bitten this project
+// ---------------------------------------------------------------------------
+//
+// `prop_bounded_streaming_roundtrip` above is kept: it is the cheap breadth case
+// (up to 500 reads x 200 bases). But it emits exactly ONE shape — `(i + j) % 4`
+// ACGT with a constant 'I' quality, LF terminators and a final newline — at
+// different sizes, so it can only ever catch a defect that lives in that shape.
+// It never has.
+//
+// The generator below walks the shapes that produced real, reproduced defects
+// here, and asserts through the shared oracle at `Fidelity::ByteExact` (qz
+// single-end with lossless quality owes every byte, terminators included):
+//
+// * **CRLF vs LF terminators** — a line-based comparison cannot see the
+//   difference, which is how CRLF normalizing to LF stayed hidden.
+// * **empty reads** — a zero-length read has no fqzcomp representation.
+// * **quality above Phred 93** — a non-printable byte in the output QUAL that
+//   every CRC still accepts. qz stores 7-bit Phred, so the representable range
+//   is ASCII 33..=160; see `quality_bytes_above_the_lossless_ceiling_are_refused_not_clamped`.
+// * **read names up to 254 bytes** — the SAM QNAME ceiling, so a FASTQ converted
+//   from a BAM sits right at it.
+// * **very long reads and a wide length spread inside one file**.
+// * **N runs and non-ACGT bases**.
+// * **uniform through chunk 0, varying afterwards** — the const-length framing
+//   decision is committed from CHUNK 0, and the `Auto` quality codec samples
+//   CHUNK 0 ONLY, so this shape only exists in a file spanning several chunks.
+//
+/// Records per chunk for the generated cases.
+///
+/// Deliberately tiny: the "uniform through chunk 0, varying afterwards" shape
+/// only exists if the file spans more than one chunk, and `records` below starts
+/// above `2 * GEN_CHUNK_RECORDS` so every generated file has at least three.
+const GEN_CHUNK_RECORDS: usize = 8;
+
+/// Length of the one very long read a shape may carry, in bases.
+const GEN_LONG_READ_LEN: usize = 65_536;
+
+/// `length_mode`: every read the same length, so const-length framing stays ON.
+const LEN_CONST: u8 = 0;
+/// `length_mode`: uniform through chunk 0, varying afterwards — the shape that
+/// makes the framing decision taken from chunk 0 wrong for a later chunk.
+const LEN_CONST_THEN_VARYING: u8 = 1;
+/// `length_mode`: lengths vary from the first record.
+const LEN_VARYING: u8 = 2;
+
+/// `alphabet`: plain ACGT.
+const ALPHA_ACGT: u8 = 0;
+/// `alphabet`: runs of a single base, N included, so N runs and homopolymers both appear.
+const ALPHA_RUNS_WITH_N: u8 = 1;
+/// `alphabet`: the IUPAC ambiguity codes and lower-case bases.
+const ALPHA_IUPAC: u8 = 2;
+
+/// `quality_mode`: constant `'I'` — what the old proptest emitted, kept as the control.
+const QUAL_CONST: u8 = 0;
+/// `quality_mode`: the printable Phred+33 range, ASCII 33..=126 (Phred 0..=93).
+const QUAL_PRINTABLE: u8 = 1;
+/// `quality_mode`: ASCII 33..=160 (Phred 0..=127) — everything qz's lossless
+/// 7-bit packing accepts, so most symbols are ABOVE Phred 93 and non-printable.
+const QUAL_ABOVE_PHRED_93: u8 = 2;
+
+/// The bases `ALPHA_IUPAC` draws from: ambiguity codes and lower case.
+const GEN_IUPAC_BASES: &[u8] = b"ACGTNRYKMSWBDHVacgtn";
+
+/// One generated FASTQ file's shape. Each field is a dimension that has cost
+/// this project a real defect; `seed` expands into the per-record choices.
+#[derive(Clone, Copy, Debug)]
+struct FastqShape {
+    seed: u64,
+    crlf: bool,
+    records: usize,
+    length_mode: u8,
+    alphabet: u8,
+    quality_mode: u8,
+    empty_read: bool,
+    long_read: bool,
+    max_header_len: usize,
+    /// Terminator bytes after the FINAL quality line: 0, or 1, or the full line
+    /// ending. `1` on a CRLF file is a bare `\r` — half a terminator, and the shape
+    /// that proves the footer stores a COUNT rather than a boolean.
+    final_terminator_len: usize,
+}
+
+/// Deterministic xorshift64* — a seeded stand-in for a per-record proptest
+/// strategy, so one `u64` expands into every read's length, bases and quality
+/// symbols and proptest still has a single value to shrink.
+struct ShapeRng(u64);
+
+impl ShapeRng {
+    fn new(seed: u64) -> Self {
+        // 0 is a fixed point of xorshift; any other state is fine.
+        Self(seed | 1)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// A value in `0..n`. `n` must be non-zero.
+    fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+}
+
+/// Build the FASTQ bytes for `shape`.
+///
+/// Returns raw bytes, never a `String`: CRLF terminators and the non-printable
+/// quality symbols of `QUAL_ABOVE_PHRED_93` are the whole point, and both are
+/// invisible to a `str::lines()`-shaped comparison.
+fn build_generated_fastq(shape: FastqShape) -> Vec<u8> {
+    let mut rng = ShapeRng::new(shape.seed);
+    let terminator: &[u8] = if shape.crlf { b"\r\n" } else { b"\n" };
+    let const_len = 1 + rng.below(200);
+    let mut out = Vec::new();
+
+    for i in 0..shape.records {
+        let mut len = match shape.length_mode {
+            LEN_CONST => const_len,
+            LEN_CONST_THEN_VARYING if i < GEN_CHUNK_RECORDS => const_len,
+            // A wide spread inside one file: a 1-base read next to a 300-base one.
+            _ => 1 + rng.below(300),
+        };
+        // The zero-length and very long reads are PLACED, not waited for. The
+        // empty read lands just past the chunk-0 boundary, so the chunk the `Auto`
+        // codec sampled did not contain one; the long read lands last. Neither
+        // fires in `LEN_CONST`, whose job is to keep const-length framing on.
+        if shape.length_mode != LEN_CONST {
+            if shape.empty_read && i == GEN_CHUNK_RECORDS {
+                len = 0;
+            } else if shape.long_read && i + 1 == shape.records {
+                len = GEN_LONG_READ_LEN;
+            }
+        }
+
+        // Read names from 1 byte up to `max_header_len`, with one record sitting
+        // exactly at the maximum.
+        let name_len = if i == shape.records / 2 {
+            shape.max_header_len
+        } else {
+            1 + rng.below(shape.max_header_len)
+        };
+        let mut name = format!("r{i}").into_bytes();
+        name.truncate(name_len);
+        while name.len() < name_len {
+            name.push(b'a' + (name.len() % 26) as u8);
+        }
+
+        let sequence: Vec<u8> = match shape.alphabet {
+            ALPHA_ACGT => (0..len).map(|_| b"ACGT"[rng.below(4)]).collect(),
+            ALPHA_RUNS_WITH_N => {
+                let mut s = Vec::with_capacity(len);
+                while s.len() < len {
+                    let base = if rng.below(3) == 0 {
+                        b'N'
+                    } else {
+                        b"ACGT"[rng.below(4)]
+                    };
+                    let run = (1 + rng.below(30)).min(len - s.len());
+                    s.extend(std::iter::repeat_n(base, run));
+                }
+                s
+            }
+            _ => (0..len)
+                .map(|_| GEN_IUPAC_BASES[rng.below(GEN_IUPAC_BASES.len())])
+                .collect(),
+        };
+
+        let quality: Vec<u8> = match shape.quality_mode {
+            QUAL_CONST => vec![b'I'; len],
+            QUAL_PRINTABLE => (0..len).map(|_| 33 + rng.below(94) as u8).collect(),
+            // 33..=160 is Phred 0..=127: the top of qz's 7-bit lossless packing.
+            // Everything above ASCII 126 is a non-printable byte in the output
+            // QUAL, which only a byte-exact comparison can check survived.
+            _ => (0..len).map(|_| 33 + rng.below(128) as u8).collect(),
+        };
+
+        out.push(b'@');
+        out.extend_from_slice(&name);
+        out.extend_from_slice(terminator);
+        out.extend_from_slice(&sequence);
+        out.extend_from_slice(terminator);
+        out.push(b'+');
+        out.extend_from_slice(terminator);
+        out.extend_from_slice(&quality);
+        if i + 1 == shape.records {
+            out.extend_from_slice(&terminator[..shape.final_terminator_len.min(terminator.len())]);
+        } else {
+            out.extend_from_slice(terminator);
+        }
+    }
+    out
+}
+
+proptest::proptest! {
+    // 32 cases keeps the whole generated set inside the debug suite's budget; the
+    // expensive breadth belongs in the fuzz targets, not here.
+    #![proptest_config(proptest::test_runner::Config {
+        cases: 32,
+        ..proptest::test_runner::Config::default()
+    })]
+
+    #[test]
+    fn prop_generated_shapes_round_trip_byte_exact(
+        seed in proptest::prelude::any::<u64>(),
+        crlf in proptest::prelude::any::<bool>(),
+        records in (GEN_CHUNK_RECORDS * 2 + 1)..=(GEN_CHUNK_RECORDS * 5),
+        length_mode in LEN_CONST..=LEN_VARYING,
+        alphabet in ALPHA_ACGT..=ALPHA_IUPAC,
+        quality_mode in QUAL_CONST..=QUAL_ABOVE_PHRED_93,
+        empty_read in proptest::prelude::any::<bool>(),
+        long_read in proptest::prelude::any::<bool>(),
+        // 254 = the SAM QNAME ceiling. `Just(254)` is a branch of its own rather
+        // than a point in the uniform range: uniform over 1..=254 puts the ceiling
+        // itself in only ~12% of 32-case runs, so most runs would never build the
+        // 254-byte name this shape is claimed to cover. With the branch, roughly
+        // half the cases pin the longest header at exactly 254 and the rest still
+        // sweep the range.
+        max_header_len in proptest::prop_oneof![
+            proptest::prelude::Just(254usize),
+            1usize..=254usize,
+        ],
+        // 0..=2 covers every ending: none, a bare `\r` on a CRLF file, and the full
+        // terminator. `build_generated_fastq` clamps to the line ending's length, so
+        // 2 on an LF file is just "fully terminated".
+        final_terminator_len in 0usize..=2,
+    ) {
+        let shape = FastqShape {
+            seed,
+            crlf,
+            records,
+            length_mode,
+            alphabet,
+            quality_mode,
+            empty_read,
+            long_read,
+            max_header_len,
+            final_terminator_len,
+        };
+        let data = build_generated_fastq(shape);
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let input = temp.path().join("in.fastq");
+        let archive = temp.path().join("out.qz");
+        let decoded = temp.path().join("decoded.fastq");
+        // Written as BYTES: `roundtrip_exact` still takes `&str`, which would make
+        // the non-UTF-8 quality symbols of `QUAL_ABOVE_PHRED_93` unreachable.
+        std::fs::write(&input, &data).unwrap();
+
+        let mut config = CompressConfig {
+            input: vec![input],
+            output: archive.clone(),
+            working_dir: temp.path().to_path_buf(),
+            threads: 1,
+            ..CompressConfig::default()
+        };
+        config.advanced.chunk_records = GEN_CHUNK_RECORDS;
+
+        // A compress-side REFUSAL of a generated shape is a FAILURE, not a skip.
+        // Nothing this generator emits is refused today — every quality symbol it
+        // uses is inside the lossless packer's ceiling — so a refusal is by
+        // definition a regression. Returning `Ok(())` on `Err` instead would make a
+        // run in which every one of the 32 shapes was refused at compress
+        // indistinguishable from 32 completed roundtrips, because a passing test's
+        // stderr is discarded. The REFUSAL half of the quality ceiling is covered
+        // by `quality_bytes_above_the_lossless_ceiling_are_refused_not_clamped`,
+        // which asserts on an out-of-range byte deliberately.
+        qz_lib::compression::compress(&config)
+            .unwrap_or_else(|e| panic!("compress refused {shape:?}: {e:#}"));
+        qz_lib::compression::decompress(&decompress_args(
+            archive,
+            decoded.clone(),
+            temp.path().to_path_buf(),
+        ))
+        .unwrap();
+
+        assert_roundtrip(
+            &format!("qz single-end, lossless quality, generated shape {shape:?}"),
+            Fidelity::ByteExact,
+            &data,
+            &std::fs::read(&decoded).unwrap(),
+        );
+    }
+}
+
+/// A quality byte the lossless packer cannot represent must be REFUSED at
+/// compress time, never silently clamped into an archive whose CRCs all pass.
+///
+/// The ceiling is ASCII 160, not 126: qz stores 7-bit Phred, so Phred 94..=127 —
+/// non-printable in the output QUAL, and exactly the "Phred > 93" shape that has
+/// bitten this project — round-trips byte-exact, while 0xFF (Phred 222) does not
+/// fit and is rejected with a message naming the byte. Both halves matter: the
+/// generator above leans on the accepted half being lossless, and a silent clamp
+/// on the other half would be an archive that verifies clean and decodes to a
+/// different file.
+#[test]
+fn quality_bytes_above_the_lossless_ceiling_are_refused_not_clamped() {
+    fn four_records_with_quality_byte(byte: u8) -> Vec<u8> {
+        let mut data = Vec::new();
+        for i in 0..4 {
+            data.extend_from_slice(format!("@r{i}\nACGTACGT\n+\n").as_bytes());
+            data.extend(std::iter::repeat_n(if i == 2 { byte } else { b'I' }, 8));
+            data.push(b'\n');
+        }
+        data
+    }
+
+    let temp_dir = TempDir::new().unwrap();
+    let temp_path = temp_dir.path().to_path_buf();
+    let compress_bytes = |name: &str, data: &[u8]| {
+        let input = temp_path.join(format!("{name}.fastq"));
+        fs::write(&input, data).unwrap();
+        let archive = temp_path.join(format!("{name}.qz"));
+        let config = CompressConfig {
+            input: vec![input],
+            output: archive.clone(),
+            working_dir: temp_path.clone(),
+            threads: 1,
+            ..CompressConfig::default()
+        };
+        (archive, qz_lib::compression::compress(&config))
+    };
+
+    let at_ceiling = four_records_with_quality_byte(160);
+    let (archive, result) = compress_bytes("ceiling", &at_ceiling);
+    result.expect("ASCII 160 is Phred 127, the top of the 7-bit lossless range");
+    let decoded = temp_path.join("ceiling-decoded.fastq");
+    qz_lib::compression::decompress(&decompress_args(
+        archive,
+        decoded.clone(),
+        temp_path.clone(),
+    ))
+    .unwrap();
+    assert_roundtrip(
+        "qz single-end, quality byte 160 (Phred 127)",
+        Fidelity::ByteExact,
+        &at_ceiling,
+        &fs::read(&decoded).unwrap(),
+    );
+
+    for byte in [161u8, 200, 255] {
+        let (_, result) = compress_bytes(
+            &format!("over{byte}"),
+            &four_records_with_quality_byte(byte),
+        );
+        let err = result.expect_err("a quality byte above Phred 127 must be refused, not clamped");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&byte.to_string()),
+            "the error must name the offending byte; got: {message}"
+        );
+        assert!(
+            message.contains("not valid Phred+33"),
+            "the error must say why the byte cannot be stored; got: {message}"
+        );
+    }
+}
+
 #[test]
 fn ultra_decompress_peak_rss_is_bounded() {
     // The qz binary lives in the workspace target dir (qz-cli crate).
@@ -2692,7 +3202,7 @@ fn generic_header_codec_end_to_end_byte_identical_all_platforms() {
 //   byte[3]    = reserved
 //   byte[4..8] = header_size (LE u32)
 //   byte[8]    = encoding_type
-// v5 chunk-major archives also end with the trailing footer magic "QZFOOTR1".
+// v5 chunk-major archives also end with the trailing `v5_layout::FOOTER_MAGIC`.
 // ---------------------------------------------------------------------------
 
 // Task 1.10: ultra emits a v5 chunk-major archive and round-trips byte-exact.
@@ -2742,7 +3252,7 @@ fn ultra_v5_roundtrips() {
     assert_eq!(bytes[2], 5, "ultra must emit chunk-major v5");
     assert_eq!(
         &bytes[bytes.len() - 8..],
-        b"QZFOOTR1",
+        &qz_lib::compression::v5_layout::FOOTER_MAGIC,
         "missing v5 footer magic"
     );
 
@@ -2797,7 +3307,7 @@ fn v5_roundtrip_checked(
     if want_version == 5 {
         assert_eq!(
             &bytes[bytes.len() - 8..],
-            b"QZFOOTR1",
+            &qz_lib::compression::v5_layout::FOOTER_MAGIC,
             "v5 archive must end with footer magic"
         );
     }
@@ -2865,18 +3375,23 @@ fn v5_no_quality_roundtrips() {
 
     let bytes = fs::read(&archive).unwrap();
     assert_eq!(bytes[2], 5, "no_quality archive must be chunk-major v5");
-    assert_eq!(&bytes[bytes.len() - 8..], b"QZFOOTR1");
+    assert_eq!(&bytes[bytes.len() - 8..], &qz_lib::compression::v5_layout::FOOTER_MAGIC);
 
     let out = temp_path.join("rt.fastq");
     qz_lib::compression::decompress(&decompress_args(archive, out.clone(), temp_path)).unwrap();
     let decoded = fs::read_to_string(&out).unwrap();
-    // Headers + sequences are preserved; quality lines are dropped (empty).
+    // Headers + sequences are preserved; the archive decodes as FASTA, so ids carry
+    // the '>' sigil and there are no '+'/quality lines.
     for i in 0..2_000 {
         assert!(
-            decoded.contains(&format!("@read{i}\nACGTACGTACGTACGTACGTACGTACGTACGT\n")),
+            decoded.contains(&format!(">read{i}\nACGTACGTACGTACGTACGTACGTACGTACGT\n")),
             "no_quality roundtrip missing record {i}"
         );
     }
+    assert!(
+        !decoded.contains("\n+\n"),
+        "FASTA output must carry no '+' line"
+    );
 }
 
 #[test]
@@ -2948,7 +3463,7 @@ fn v5_decompress_to_writer_roundtrips() {
 // Task 1.12: adversarial footer / integrity tests.
 //
 // The v5 archive ends with a 20-byte locator:
-//   [footer_len: u64 LE][footer_crc32: u32 LE][magic "QZFOOTR1": 8B]
+//   [footer_len: u64 LE][footer_crc32: u32 LE][`v5_layout::FOOTER_MAGIC`: 8B]
 // so for an archive of length `len`:
 //   footer_len   = bytes[len-20 .. len-12]
 //   footer_crc32 = bytes[len-12 .. len-8]
@@ -2959,7 +3474,7 @@ fn v5_decompress_to_writer_roundtrips() {
 //   then n_entries × 31-byte ChunkDirEntry:
 //     chunk_index u32(4) | role u8(1) | mate u8(1) | codec u8(1) | offset u64(8)
 //     | length u64(8) | record_count u64(8)
-// Entry i begins at  footer_start + 16 + i*31.  Field offsets within an entry:
+// Entry i begins at `v5_layout::entry_offset(footer_start, i)`.  Field offsets within an entry:
 //   chunk_index +0 | role +4 | mate +5 | codec +6 | offset +7 | length +15 | record_count +23 (8 bytes)
 //
 // The decoder (build_indices_from_footer) validates: locator magic, footer_len
@@ -3001,7 +3516,7 @@ fn make_v5(dir: &std::path::Path) -> std::path::PathBuf {
     assert_eq!(bytes[2], 5, "make_v5 must produce a chunk-major v5 archive");
     assert_eq!(
         &bytes[bytes.len() - 8..],
-        b"QZFOOTR1",
+        &qz_lib::compression::v5_layout::FOOTER_MAGIC,
         "make_v5 archive must end with the footer magic"
     );
     archive
@@ -3028,8 +3543,11 @@ fn v5_refresh_footer_crc(bytes: &mut [u8]) {
 }
 
 /// Byte offset of entry `i` inside the footer body, given the body start.
+///
+/// Delegates rather than restating 20 and 31: a stale copy here failed as a nonsense
+/// assertion about unrelated fields, not as an offset error.
 fn v5_entry_offset(footer_start: usize, i: usize) -> usize {
-    footer_start + 16 + i * 31
+    qz_lib::compression::v5_layout::entry_offset(footer_start, i)
 }
 
 /// Write `bytes` to a fresh path in `dir` and attempt to `decompress` it,
@@ -3273,22 +3791,22 @@ fn v5_single_end_rejects_headerdelta_role() {
 
 #[test]
 fn v5_single_end_rejects_paired_archive_type() {
-    // archive_type byte is byte 3 of the front header. Flipping a single-end v5
-    // archive's type to 1 (paired) now ROUTES it to the paired decoder (production
-    // dispatch decodes archive_type=1 via decompress_paired_v5). The paired
-    // directory validator then rejects it: a single-end footer carries mate-0
-    // entries, which are illegal in the paired (archive_type=1) role/codec matrix.
-    // So a mistyped archive still cannot be mis-decoded — it errors at validation.
+    // archive_type is byte 3 of the front header. Flipping a single-end v5 archive's
+    // type to 1 (paired) is now caught by the header CRC32 before any dispatch
+    // happens — a strictly earlier and stronger gate than the paired directory
+    // validator that used to catch it (which only fired after routing to the paired
+    // decoder). The invariant under test is unchanged: a mistyped archive can never
+    // be mis-decoded.
     let dir = TempDir::new().unwrap();
     let archive = make_v5(dir.path());
     let mut bytes = fs::read(&archive).unwrap();
     bytes[3] = 1;
-    let res = v5_decompress_mutated(dir.path(), &bytes);
-    // Pin the specific gate: validate_paired_directory rejects the mate-0 entry.
-    let err = res.unwrap_err().to_string();
+    let err = v5_decompress_mutated(dir.path(), &bytes)
+        .expect_err("a mistyped archive must not decode")
+        .to_string();
     assert!(
-        err.contains("illegal") && err.contains("mate 0"),
-        "expected the paired directory validator to reject the mate-0 entry, got: {err}"
+        err.contains("CRC32"),
+        "expected the front-header CRC to reject the flipped archive_type, got: {err}"
     );
 }
 
@@ -3353,4 +3871,533 @@ fn ultra_degenerate_small_input_roundtrips() {
             "ultra degenerate roundtrip failed on iteration {iter}"
         );
     }
+}
+
+/// The README promises byte-identical output, and line terminators are the part a
+/// line-based comparison cannot see — which is exactly why CRLF being normalized
+/// to LF went unnoticed for so long. These go through the oracle at `ByteExact`.
+#[test]
+fn crlf_input_round_trips_byte_identically() {
+    let crlf = MULTI_READ_DATA.replace('\n', "\r\n");
+    let (original, decompressed) = roundtrip_bytes(&crlf, |_| {});
+    assert!(
+        original.windows(2).any(|w| w == b"\r\n"),
+        "fixture lost its CRLF before compress"
+    );
+    assert_roundtrip(
+        "qz single-end, CRLF input",
+        Fidelity::ByteExact,
+        &original,
+        &decompressed,
+    );
+}
+
+#[test]
+fn lf_input_still_round_trips_byte_identically() {
+    // The other half of the flag: an LF archive must not gain carriage returns.
+    let (original, decompressed) = roundtrip_bytes(MULTI_READ_DATA, |_| {});
+    assert!(!decompressed.contains(&b'\r'), "LF input gained a CR");
+    assert_roundtrip(
+        "qz single-end, LF input",
+        Fidelity::ByteExact,
+        &original,
+        &decompressed,
+    );
+}
+
+#[test]
+fn crlf_fasta_round_trips_byte_identically() {
+    // FASTA takes a different assembly branch (no '+'/quality lines), so the
+    // terminator has to reach that branch too.
+    let fasta = ">seq1\r\nACGTACGTACGTACGT\r\n>seq2\r\nTGCATGCATGCATGCA\r\n";
+    let (original, decompressed) = roundtrip_bytes(fasta, |c| c.fasta = true);
+    assert_roundtrip(
+        "qz single-end FASTA, CRLF input",
+        Fidelity::ByteExact,
+        &original,
+        &decompressed,
+    );
+}
+
+#[test]
+fn mixed_line_endings_fail_the_compress_with_an_actionable_message() {
+    // One flag cannot describe a mixed file. Refusing beats silently rewriting.
+    let temp_dir = TempDir::new().unwrap();
+    let temp_path = temp_dir.path().to_path_buf();
+    let input = temp_path.join("mixed.fastq");
+    fs::write(&input, "@r1\r\nACGT\r\n+\r\nIIII\r\n@r2\nACGT\n+\nIIII\n").unwrap();
+    let err = qz_lib::compression::compress(&CompressConfig {
+        input: vec![input],
+        output: temp_path.join("mixed.qz"),
+        working_dir: temp_path.clone(),
+        threads: 1,
+        ..CompressConfig::default()
+    })
+    .expect_err("a file mixing CRLF and LF must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("line ending"), "got: {msg}");
+    assert!(msg.contains("dos2unix"), "must say what to do; got: {msg}");
+}
+
+#[test]
+fn crlf_paired_round_trips_byte_identically() {
+    // Paired takes a different producer and a different assembly call, and the ONE
+    // archive flag has to cover both mates.
+    let temp_dir = TempDir::new().unwrap();
+    let temp_path = temp_dir.path().to_path_buf();
+    let r1_text = "@r1/1\r\nACGTACGT\r\n+\r\nIIIIIIII\r\n@r2/1\r\nTGCATGCA\r\n+\r\nHHHHHHHH\r\n";
+    let r2_text = "@r1/2\r\nGGGGCCCC\r\n+\r\nJJJJJJJJ\r\n@r2/2\r\nAAAATTTT\r\n+\r\nKKKKKKKK\r\n";
+    let r1 = temp_path.join("r1.fastq");
+    let r2 = temp_path.join("r2.fastq");
+    fs::write(&r1, r1_text).unwrap();
+    fs::write(&r2, r2_text).unwrap();
+    let archive = temp_path.join("p.qz");
+    qz_lib::compression::compress(&CompressConfig {
+        input: vec![r1.clone(), r2.clone()],
+        output: archive.clone(),
+        working_dir: temp_path.clone(),
+        threads: 1,
+        ..CompressConfig::default()
+    })
+    .unwrap();
+    // Paired decompress takes ONE -o and uses it as a prefix (_R1/_R2).
+    let prefix = temp_path.join("out");
+    qz_lib::compression::decompress(&decompress_args(archive, prefix, temp_path.clone())).unwrap();
+    assert_roundtrip(
+        "qz paired R1, CRLF input",
+        Fidelity::ByteExact,
+        r1_text.as_bytes(),
+        &fs::read(temp_path.join("out_R1.fastq")).unwrap(),
+    );
+    assert_roundtrip(
+        "qz paired R2, CRLF input",
+        Fidelity::ByteExact,
+        r2_text.as_bytes(),
+        &fs::read(temp_path.join("out_R2.fastq")).unwrap(),
+    );
+}
+
+#[test]
+fn paired_mates_with_different_line_endings_are_refused() {
+    // One flag covers both mates, so rewriting one to match the other would be a
+    // silent byte change in exactly the file the user did not ask to convert.
+    let temp_dir = TempDir::new().unwrap();
+    let temp_path = temp_dir.path().to_path_buf();
+    let r1 = temp_path.join("r1.fastq");
+    let r2 = temp_path.join("r2.fastq");
+    fs::write(&r1, "@r1/1\r\nACGT\r\n+\r\nIIII\r\n").unwrap();
+    fs::write(&r2, "@r1/2\nACGT\n+\nIIII\n").unwrap();
+    let err = qz_lib::compression::compress(&CompressConfig {
+        input: vec![r1, r2],
+        output: temp_path.join("p.qz"),
+        working_dir: temp_path.clone(),
+        threads: 1,
+        ..CompressConfig::default()
+    })
+    .expect_err("mates with different line endings must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("line ending"), "got: {msg}");
+}
+
+/// A FASTQ whose first chunk is all one length but which varies later is VALID input.
+/// Constant-length framing is committed from chunk 0 and used to hard-fail it, with an
+/// error naming the manual way out.
+///
+/// It is now recovered automatically: the attempt is discarded and the whole
+/// compression restarts with framing disabled. Per-chunk framing would be better still
+/// (a varying chunk would cost only itself) but is not reachable in this engine —
+/// blocks are dispatched and compressed long before a chunk closes, so by the time a
+/// violating record appears most of the chunk is already framed without varints.
+const VARIABLE_LATER_DATA: &str = "\
+@r1\nACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIII\n\
+@r2\nTGCATGCATGCATGCA\n+\nHHHHHHHHHHHHHHHH\n\
+@r3\nAAAACCCCGGGGTTTTAAAA\n+\nBBBBBBBBBBBBBBBBBBBB\n";
+
+#[test]
+fn variable_lengths_after_chunk_zero_are_recovered_automatically() {
+    let temp_dir = TempDir::new().unwrap();
+    let temp_path = temp_dir.path().to_path_buf();
+    let input = temp_path.join("var.fastq");
+    fs::write(&input, VARIABLE_LATER_DATA).unwrap();
+    let archive = temp_path.join("var.qz");
+    let mut cfg = CompressConfig {
+        input: vec![input],
+        output: archive.clone(),
+        working_dir: temp_path.clone(),
+        threads: 1,
+        ..CompressConfig::default()
+    };
+    // Force a chunk boundary after the first two (equal-length) records so chunk 0
+    // establishes a constant length that record 3 then breaks.
+    cfg.advanced.chunk_records = 2;
+    qz_lib::compression::compress(&cfg).expect("the violation must be recovered, not refused");
+
+    // Recovering into a corrupt archive would be worse than the refusal it replaced,
+    // so the roundtrip is the assertion that matters here.
+    let out = temp_path.join("var.out.fastq");
+    qz_lib::compression::decompress(&decompress_args(archive, out.clone(), temp_path))
+        .expect("the recovered archive must decode");
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        VARIABLE_LATER_DATA,
+        "the recovered archive must reproduce the input exactly"
+    );
+}
+
+#[test]
+fn const_lengths_off_compresses_a_file_that_changes_length_later() {
+    let temp_dir = TempDir::new().unwrap();
+    let temp_path = temp_dir.path().to_path_buf();
+    let input = temp_path.join("var.fastq");
+    fs::write(&input, VARIABLE_LATER_DATA).unwrap();
+    let archive = temp_path.join("var.qz");
+    let mut cfg = CompressConfig {
+        input: vec![input.clone()],
+        output: archive.clone(),
+        working_dir: temp_path.clone(),
+        threads: 1,
+        ..CompressConfig::default()
+    };
+    cfg.advanced.chunk_records = 2;
+    cfg.advanced.const_lengths = false;
+    qz_lib::compression::compress(&cfg).unwrap();
+    let out = temp_path.join("out.fastq");
+    qz_lib::compression::decompress(&decompress_args(archive, out.clone(), temp_path)).unwrap();
+    assert_eq!(fs::read_to_string(&out).unwrap(), VARIABLE_LATER_DATA);
+}
+
+/// The '+' separator line may repeat the record id (the canonical SRA form). qz read
+/// the line only to check it starts with '+', then discarded the rest — so the output
+/// was not byte-identical, and deep verify could not see it because its CRC is taken
+/// over the RECONSTRUCTED bytes, not the original.
+const PLUS_ID_DATA: &str = "\
+@SRR001666.1 071112_SLXA-EAS1_s_7:5:1:817:345 length=36\n\
+GGGTGATGGCCGCTGCCGATGGCGTCAAATCCCACC\n\
++SRR001666.1 071112_SLXA-EAS1_s_7:5:1:817:345 length=36\n\
+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n\
+@SRR001666.2 071112_SLXA-EAS1_s_7:5:1:801:338 length=36\n\
+GTTCAGGGATACGACGTTTGTATTTTAAGAATCTGA\n\
++SRR001666.2 071112_SLXA-EAS1_s_7:5:1:801:338 length=36\n\
+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n";
+
+#[test]
+fn plus_line_repeating_the_id_round_trips_byte_identically() {
+    let (original, decompressed) = roundtrip(PLUS_ID_DATA, |_| {});
+    assert_eq!(
+        original, decompressed,
+        "a '+' line that repeats the id must be re-emitted, not replaced with a bare '+'"
+    );
+}
+
+#[test]
+fn bare_plus_line_still_round_trips_byte_identically() {
+    // The other half: a plain '+' must not gain the id.
+    let (original, decompressed) = roundtrip(MULTI_READ_DATA, |_| {});
+    assert!(!decompressed.contains("+read"), "bare '+' gained an id");
+    assert_eq!(original, decompressed);
+}
+
+/// `--to-fasta` (the flag formerly spelled `--no-quality`) drops the quality stream.
+/// It must emit valid FASTA — `>id` + sequence, two lines — NOT a 4-line FASTQ record
+/// with an empty quality line, which is what it used to write and which qz's own
+/// reader rejects (it enforces seq.len() == qual.len()).
+///
+/// The oracle is qz's own FASTA reader: if qz cannot re-read what qz just wrote, the
+/// output is not FASTA.
+#[test]
+fn to_fasta_output_is_readable_fasta() {
+    let temp_dir = TempDir::new().unwrap();
+    let temp_path = temp_dir.path().to_path_buf();
+    let input = temp_path.join("in.fastq");
+    fs::write(&input, MULTI_READ_DATA).unwrap();
+    let archive = temp_path.join("nq.qz");
+    qz_lib::compression::compress(&CompressConfig {
+        input: vec![input],
+        output: archive.clone(),
+        working_dir: temp_path.clone(),
+        threads: 1,
+        no_quality: true,
+        ..CompressConfig::default()
+    })
+    .unwrap();
+    let out = temp_path.join("out.fasta");
+    qz_lib::compression::decompress(&decompress_args(archive, out.clone(), temp_path.clone()))
+        .unwrap();
+
+    let text = fs::read_to_string(&out).unwrap();
+    assert!(
+        text.starts_with('>'),
+        "quality-less output must be FASTA (leading '>'), got:\n{text}"
+    );
+    assert!(
+        !text.contains("\n+\n"),
+        "quality-less output must not carry a FASTQ '+' line:\n{text}"
+    );
+
+    let f = fs::File::open(&out).unwrap();
+    let mut r = qz_lib::io::FastqReader::new(std::io::BufReader::new(f), true);
+    let mut n = 0;
+    while let Some(rec) = r.next().unwrap_or_else(|e| {
+        panic!(
+            "qz cannot re-read its own quality-less output: {e}\n{}",
+            fs::read_to_string(&out).unwrap()
+        )
+    }) {
+        assert!(
+            rec.quality.is_none() || rec.quality.as_ref().map_or(0, |q| q.len()) == 0,
+            "FASTA records carry no quality"
+        );
+        assert!(!rec.sequence.is_empty(), "sequence must survive");
+        n += 1;
+    }
+    assert_eq!(n, 3);
+}
+
+/// Regression: a zero-length read that appears AFTER chunk 0.
+///
+/// `Auto` resolves the quality codec from chunk 0 only (`chunk_has_empty_quality`
+/// samples that one chunk), and the choice is committed to the front header, so an
+/// empty read further into the file still reaches the fqzcomp encoder — which cannot
+/// represent one. Round-1 fixed the chunk-0 case; this is the tail the sampling misses.
+///
+/// The compressor is allowed to refuse, but the remedy its error names MUST work. This
+/// pins that contract: the BSC quality backend (`quality_compressor = Bsc`, the
+/// `--config` discriminant 1) round-trips the same input byte-identically.
+#[test]
+fn zero_length_read_after_chunk_zero_is_compressible_via_the_named_remedy() {
+    use qz_lib::cli::QualityCompressor;
+
+    let temp_dir = TempDir::new().unwrap();
+    let temp_path = temp_dir.path().to_path_buf();
+
+    // Chunk 0 must be big enough that `Auto` actually picks fqzcomp, or the test is a
+    // tautology: below `MIN_READS_QUALITY_CTX` (100_000) Auto resolves to Bsc anyway and
+    // the fqz path is never taken. Verified by sabotage — at 240 records, dropping the
+    // remedy below still passed. So: 100_001 clean records in chunk 0, then the empty
+    // read in chunk 1, past the chunk the codec was resolved and committed from.
+    const CHUNK0: usize = 100_001;
+    let mut data = String::with_capacity(CHUNK0 * 40);
+    for i in 0..CHUNK0 {
+        data.push_str(&format!("@r{i}\nACGTACGTACGT\n+\nIIIIIIIIIIII\n"));
+    }
+    data.push_str("@empty\n\n+\n\n");
+    for i in 0..8 {
+        data.push_str(&format!("@t{i}\nACGTACGTACGT\n+\nIIIIIIIIIIII\n"));
+    }
+    let input_fastq = temp_path.join("late_empty.fastq");
+    fs::write(&input_fastq, &data).unwrap();
+
+    let archive_path = temp_path.join("late_empty.qz");
+    let mut args = CompressConfig {
+        input: vec![input_fastq],
+        output: archive_path.clone(),
+        working_dir: temp_path.clone(),
+        threads: 1,
+        ..CompressConfig::default()
+    };
+    args.advanced.chunk_records = CHUNK0;
+    // The two knobs the error message names. `const_lengths` must go too: the empty
+    // read breaks the constant-length framing committed from chunk 0.
+    args.advanced.quality_compressor = QualityCompressor::Bsc;
+    args.advanced.const_lengths = false;
+
+    qz_lib::compression::compress(&args)
+        .expect("the remedy named in the empty-quality error must actually compress");
+
+    let output_fastq = temp_path.join("late_empty.out.fastq");
+    qz_lib::compression::decompress(&decompress_args(
+        archive_path,
+        output_fastq.clone(),
+        temp_path,
+    ))
+    .expect("archive must decode");
+    assert_eq!(
+        data,
+        fs::read_to_string(&output_fastq).unwrap(),
+        "a FASTQ with a zero-length read past chunk 0 must round-trip byte-identically"
+    );
+}
+
+/// The defect this whole change exists for: qz appended a line terminator the input
+/// never had. Measured before the fix: a 569-byte LF file came back 570 bytes, and a
+/// 649-byte file ending in a bare `\r` came back 650.
+///
+/// The third case is the one a boolean could not have fixed. `\r` at EOF is HALF a
+/// CRLF terminator, so "did it end with a terminator?" has no correct answer; the
+/// footer stores a byte COUNT and decode emits `&nl[..count]`.
+#[test]
+fn inputs_with_a_short_final_terminator_round_trip_byte_identically() {
+    for (name, data) in [
+        ("lf, unterminated", "@r1\nACGT\n+\nIIII\n@r2\nTTTT\n+\nJJJJ"),
+        ("crlf, unterminated", "@r1\r\nACGT\r\n+\r\nIIII\r\n@r2\r\nTTTT\r\n+\r\nJJJJ"),
+        ("crlf, bare cr", "@r1\r\nACGT\r\n+\r\nIIII\r\n@r2\r\nTTTT\r\n+\r\nJJJJ\r"),
+        // Controls: a normally terminated file must be untouched by all of this.
+        ("lf, terminated", "@r1\nACGT\n+\nIIII\n@r2\nTTTT\n+\nJJJJ\n"),
+        ("crlf, terminated", "@r1\r\nACGT\r\n+\r\nIIII\r\n@r2\r\nTTTT\r\n+\r\nJJJJ\r\n"),
+    ] {
+        let (original, decompressed) = roundtrip_bytes(data, |_| {});
+        assert_roundtrip(name, Fidelity::ByteExact, &original, &decompressed);
+    }
+}
+
+/// The v5 footer stores ONE `fasta_wrap_width` and ONE `fasta_max_line`, while
+/// `final_terminator_len` is per-mate. That asymmetry is only sound because FASTA is
+/// single-end: `reject_unsupported_common` refuses `--fasta` in paired and reference
+/// modes. Three outside reviewers independently read the asymmetry as a paired-FASTA
+/// data-loss bug, so pin the assumption rather than leave it to a comment.
+///
+/// If paired FASTA is ever implemented, this test fails — and the fix is to make those
+/// two footer fields per-mate, exactly like `final_terminator_len`.
+#[test]
+fn paired_fasta_is_refused_so_one_wrap_width_suffices() {
+    let dir = TempDir::new().unwrap(); // already imported at the top of this file
+    let r1 = dir.path().join("r1.fa");
+    let r2 = dir.path().join("r2.fa");
+    std::fs::write(&r1, b">a/1\nACGT\nAC\n").unwrap();
+    std::fs::write(&r2, b">a/2\nACGT\nACGT\n").unwrap();
+
+    let cfg = qz_lib::cli::CompressConfig {
+        input: vec![r1, r2],
+        output: dir.path().join("out.qz"),
+        working_dir: dir.path().to_path_buf(),
+        threads: 1,
+        fasta: true,
+        ..qz_lib::cli::CompressConfig::default()
+    };
+    let err = qz_lib::compression::compress(&cfg)
+        .expect_err("paired FASTA must be refused; if it is now supported, fasta_wrap_width and fasta_max_line must become per-mate")
+        .to_string();
+    assert!(
+        err.contains("FASTA not supported"),
+        "the refusal must name FASTA, got: {err}"
+    );
+}
+
+#[test]
+fn paired_crlf_survives_a_mixed_r2_header_codec_archive() {
+    // Paired decode has TWO decoders. The streaming one honours the archive's line
+    // ending; the serial "legacy" one (`paired/mod.rs`) exists only for archives whose
+    // R2 header codec DIFFERS between chunks, which the streaming engine cannot
+    // express. That second decoder hardcoded `\n` and `\n+\n`, so a CRLF archive
+    // routed to it came back with every CR stripped — 160 bytes lost on 40 records,
+    // with compress, decompress AND deep verify all exiting 0.
+    //
+    // The fixture forces the mixed-codec shape rather than hoping for it: chunk 0's R2
+    // ids mirror R1 (delta wins), chunk 1's are unrelated (columnar wins). That is the
+    // ONLY way to reach the second decoder, and if it stops working this test passes
+    // vacuously through the streaming path — which is why it must be seen to FAIL
+    // before the fix.
+    let temp_dir = TempDir::new().unwrap();
+    let tp = temp_dir.path().to_path_buf();
+    let n = 40usize;
+    let mut s1 = String::new();
+    let mut s2 = String::new();
+    for i in 0..n {
+        let q = "IIIIIIIIII";
+        s1.push_str(&format!("@read{i}/1\r\nACGTACGTAC\r\n+\r\n{q}\r\n"));
+        if i < 20 {
+            s2.push_str(&format!("@read{i}/2\r\nACGTACGTAC\r\n+\r\n{q}\r\n"));
+        } else {
+            // High-entropy, unrelated to R1 -> delta loses, columnar wins for chunk 1.
+            s2.push_str(&format!(
+                "@x{}z{}q{}\r\nACGTACGTAC\r\n+\r\n{q}\r\n",
+                i * 7919,
+                i * 104729,
+                i * 15485863
+            ));
+        }
+    }
+    let r1 = tp.join("r1.fastq");
+    let r2 = tp.join("r2.fastq");
+    fs::write(&r1, &s1).unwrap();
+    fs::write(&r2, &s2).unwrap();
+
+    let archive = tp.join("p.qz");
+    let mut c = CompressConfig {
+        input: vec![r1, r2],
+        output: archive.clone(),
+        working_dir: tp.clone(),
+        threads: 1,
+        ..CompressConfig::default()
+    };
+    c.advanced.chunk_records = 20; // two chunks, so the codec choice can differ
+    qz_lib::compression::compress(&c).expect("paired compress");
+
+    let prefix = tp.join("out");
+    qz_lib::compression::decompress(&decompress_args(archive, prefix, tp.clone())).unwrap();
+    assert_roundtrip(
+        "qz paired R1, CRLF, mixed R2 header codec",
+        Fidelity::ByteExact,
+        s1.as_bytes(),
+        &fs::read(tp.join("out_R1.fastq")).unwrap(),
+    );
+    assert_roundtrip(
+        "qz paired R2, CRLF, mixed R2 header codec",
+        Fidelity::ByteExact,
+        s2.as_bytes(),
+        &fs::read(tp.join("out_R2.fastq")).unwrap(),
+    );
+}
+
+#[test]
+fn interleaved_crlf_survives_a_mixed_r2_header_codec_archive() {
+    // Sibling of `paired_crlf_survives_a_mixed_r2_header_codec_archive`, for the OTHER
+    // legacy formatter. `emit_records_interleaved` is a separate function serving
+    // `decompress_interleaved`, and it carried the same hardcoded `\n` / `\n+\n`.
+    // Fixing only the two-file path would have left this one corrupting CRLF archives,
+    // which is precisely the copy-paste failure this whole change exists to end.
+    let temp_dir = TempDir::new().unwrap();
+    let tp = temp_dir.path().to_path_buf();
+    let n = 40usize;
+    let mut s1 = String::new();
+    let mut s2 = String::new();
+    let mut want = String::new();
+    for i in 0..n {
+        let q = "IIIIIIIIII";
+        let a = format!("@read{i}/1\r\nACGTACGTAC\r\n+\r\n{q}\r\n");
+        let b = if i < 20 {
+            format!("@read{i}/2\r\nACGTACGTAC\r\n+\r\n{q}\r\n")
+        } else {
+            format!(
+                "@x{}z{}q{}\r\nACGTACGTAC\r\n+\r\n{q}\r\n",
+                i * 7919,
+                i * 104729,
+                i * 15485863
+            )
+        };
+        s1.push_str(&a);
+        s2.push_str(&b);
+        // Interleaved output is r0/1, r0/2, r1/1, r1/2, ...
+        want.push_str(&a);
+        want.push_str(&b);
+    }
+    let r1 = tp.join("r1.fastq");
+    let r2 = tp.join("r2.fastq");
+    fs::write(&r1, &s1).unwrap();
+    fs::write(&r2, &s2).unwrap();
+
+    let archive = tp.join("p.qz");
+    let mut c = CompressConfig {
+        input: vec![r1, r2],
+        output: archive.clone(),
+        working_dir: tp.clone(),
+        threads: 1,
+        ..CompressConfig::default()
+    };
+    c.advanced.chunk_records = 20;
+    qz_lib::compression::compress(&c).expect("paired compress");
+
+    let out = tp.join("inter.fastq");
+    qz_lib::compression::decompress_interleaved(&decompress_args(
+        archive,
+        out.clone(),
+        tp.clone(),
+    ))
+    .unwrap();
+    assert_roundtrip(
+        "qz interleaved, CRLF, mixed R2 header codec",
+        Fidelity::ByteExact,
+        want.as_bytes(),
+        &fs::read(&out).unwrap(),
+    );
 }

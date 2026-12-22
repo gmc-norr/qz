@@ -190,13 +190,15 @@ fn single_end_reference_dispatch_roundtrip() {
     ))
     .unwrap();
 
-    // archive_type 4 + classifiers: single-end reference IS its own predicate,
-    // and is NOT the (two-output) `is_reference_archive` — so it stays decodable
-    // through the qz-python single-output API.
+    // archive_type 4 + classifier: single-end reference is its OWN kind, distinct
+    // from the (two-output) `PairedRef` — so it stays decodable through the
+    // qz-python single-output API.
     let b = std::fs::read(&out).unwrap();
     assert_eq!(b[3], 4, "single-end reference archive_type");
-    assert!(qz_lib::compression::is_reference_single_archive(&out).unwrap());
-    assert!(!qz_lib::compression::is_reference_archive(&out).unwrap());
+    assert_eq!(
+        qz_lib::compression::ArchiveKind::of(&out).unwrap(),
+        Some(qz_lib::compression::ArchiveKind::SingleRef)
+    );
 
     // Top-level decompress dispatch routes Some(4) to one FASTQ (verbatim output[0]).
     assert_roundtrip_single(d.path(), out, "dec.fastq", &s1);
@@ -246,17 +248,19 @@ fn single_reference_compress_writes_type4_archive() {
     assert_eq!(&b[0..2], b"QZ", "magic");
     assert_eq!(b[2], 5, "v5 chunk-major version");
     assert_eq!(b[3], 4, "single-end reference archive_type");
-    // FIX 3: `is_reference_archive` stays type-2-only — a single-end (type-4) archive
-    // is its OWN classifier and is NOT a (two-output) reference archive, so it remains
-    // decodable through the qz-python single-output API.
-    assert!(
-        qz_lib::compression::is_reference_single_archive(&out)
-            .expect("is_reference_single_archive"),
+    // FIX 3: a single-end (type-4) archive is its OWN kind and is NOT the
+    // (two-output) `PairedRef`, so it remains decodable through the qz-python
+    // single-output API. `SingleRef` != `PairedRef` states both halves at once;
+    // the output contract is what the single-output API actually depends on.
+    assert_eq!(
+        qz_lib::compression::ArchiveKind::of(&out).expect("ArchiveKind::of"),
+        Some(qz_lib::compression::ArchiveKind::SingleRef),
         "type-4 archive must classify as single-end reference"
     );
-    assert!(
-        !qz_lib::compression::is_reference_archive(&out).expect("is_reference_archive"),
-        "type-4 (single-output) archive must NOT classify as (two-output) reference"
+    assert_eq!(
+        qz_lib::compression::ArchiveKind::SingleRef.output_contract(),
+        qz_lib::compression::OutputContract::Single,
+        "type-4 archive must stay single-output"
     );
 }
 
@@ -293,8 +297,8 @@ fn single_reference_fast_roundtrip_byte_identical() {
 // (placed before Step 5's tests so the helpers exist when those tests compile)
 
 const ENTRY_BYTES: usize = 31; // chunk_index(4)+role(1)+mate(1)+codec(1)+off(8)+len(8)+rc(8)
-const V5_LOCATOR_LEN: usize = 20;
-const V5_FOOTER_PREFIX: usize = 8 + 4 + 4; // num_reads + num_chunks + n_entries
+use qz_lib::compression::v5_layout::LOCATOR_LEN as V5_LOCATOR_LEN;
+use qz_lib::compression::v5_layout::FOOTER_PREFIX as V5_FOOTER_PREFIX;
 
 #[derive(Clone, Copy)]
 struct FEntry {
@@ -321,7 +325,7 @@ fn v5_footer_crc(footer: &[u8]) -> u32 {
 }
 fn v5_footer_span(bytes: &[u8]) -> (usize, usize) {
     let loc = bytes.len() - V5_LOCATOR_LEN;
-    assert_eq!(&bytes[loc + 12..], b"QZFOOTR1", "not a v5 archive");
+    assert_eq!(&bytes[loc + 12..], &qz_lib::compression::v5_layout::FOOTER_MAGIC, "not a v5 archive");
     let footer_len = u64::from_le_bytes(bytes[loc..loc + 8].try_into().unwrap()) as usize;
     (loc - footer_len, footer_len)
 }
@@ -369,7 +373,6 @@ const R_HEADERS: u8 = 0; // StreamRole::Headers
 const R_QUAL: u8 = 3; // StreamRole::Qual
 const R_CONSENSUS: u8 = 6; // StreamRole::PackedBacking
 const R_INTERVALMAP: u8 = 7; // StreamRole::IntervalMap
-#[allow(dead_code)]
 const R_NBITMAP: u8 = 8; // StreamRole::NBitmap
 #[allow(dead_code)]
 const R_REFMETA: u8 = 9; // StreamRole::ReferenceMeta
@@ -876,4 +879,85 @@ fn single_hostile_inflated_entry_count() {
         b[v.entry_count_abs..v.entry_count_abs + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         v5_refresh_footer_crc(b);
     });
+}
+
+/// Single-end reference (archive type 4) must not invent a final terminator either.
+///
+/// Reference mode has its OWN writer thread, its own producer, and its own emitters,
+/// so it carries the fact through a completely separate path from single-end/paired.
+/// Every other reference fixture ends with a newline, where the trim is a no-op — so
+/// none of them can see this.
+#[test]
+fn single_reference_preserves_a_missing_final_terminator() {
+    let d = tempfile::tempdir().unwrap();
+    let (refp, r1p, s1) = make_synthetic_single(d.path());
+    // Same fixture, minus the very last byte.
+    let trimmed = s1.strip_suffix('\n').expect("fixture ends with a newline").to_string();
+    w(&r1p, &trimmed);
+
+    let out = d.path().join("s.qz");
+    let mut c = cfg_ref_single(r1p, out.clone(), d.path().to_path_buf(), refp);
+    c.advanced.chunk_records = 64; // several chunks — the last one carries the trim
+    qz_lib::compression::compress(&c).unwrap();
+
+    let bytes = std::fs::read(&out).unwrap();
+    let (fs_off, _) = v5_footer_span(&bytes);
+    assert_eq!(
+        [bytes[fs_off + 16], bytes[fs_off + 17]],
+        [0u8, 0u8],
+        "type 4 is single-output: both footer slots carry the same value"
+    );
+
+    assert_roundtrip_single(d.path(), out, "dec.fastq", &trimmed);
+}
+
+/// Single-end mirror of `reference_integration::
+/// reference_fast_verify_rejects_a_flipped_nbitmap_base_count`.
+///
+/// Flipping the NBitmap global's declared base count must be REJECTED by
+/// `verify --fast` on a single-end reference archive too.
+///
+/// As in the paired case, the sole guard is the pre-walk
+/// `validate_reference_directory_single` (reference/format.rs), which emits
+/// `"N-bitmap record_count {} != backing record_count {}"` from inside
+/// `open_ref_single` before `fast_verify_walk` ever runs. The fast branch's
+/// former post-walk `"N-bitmap base count ... != consensus base count ..."` was
+/// deleted as dead code: the walker pins each entry's `rc_sum` to that entry's
+/// own `record_count`, so it compared two values the validator had already
+/// proved equal. Measured: deleting the post-walk check leaves this test green;
+/// deleting the validator check reddens it with the walker's
+/// `block record_count sum ... != ...` instead. The assertion names the specific
+/// message so it is not a tautology.
+#[test]
+fn single_reference_fast_verify_rejects_a_flipped_nbitmap_base_count() {
+    let d = tempfile::TempDir::new().unwrap();
+    let (bytes, _path, _s1) = valid_archive(d.path());
+
+    // Entry wire layout: chunk_index u32(4) role u8(1) mate u8(1) codec u8(1)
+    // offset u64(8) length u64(8) record_count u64(8) -> record_count at +23.
+    const RC_OFF: usize = 4 + 1 + 1 + 1 + 8 + 8;
+    let nb = find_role(&fview(&bytes), R_NBITMAP);
+    let mut b = bytes.clone();
+    let rc_abs = nb.abs + RC_OFF;
+    let bumped = read_u64(&b, rc_abs) + 1;
+    b[rc_abs..rc_abs + 8].copy_from_slice(&bumped.to_le_bytes());
+    // Refresh the locator CRC so the generic footer-CRC check passes and the
+    // count guard under test is what rejects.
+    v5_refresh_footer_crc(&mut b);
+
+    let archive = d.path().join("nbitmap_count_flipped.qz");
+    std::fs::write(&archive, &b).unwrap();
+    let vc = VerifyConfig {
+        input: archive,
+        working_dir: d.path().to_path_buf(),
+        num_threads: 1,
+        fast: true,
+    };
+    let err = qz_lib::compression::verify(&vc)
+        .expect_err("a flipped NBitmap base count must be rejected by fast verify");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("N-bitmap record_count"),
+        "must reject on the declared-count relation, got: {msg}"
+    );
 }

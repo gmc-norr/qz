@@ -10,6 +10,15 @@ target-cuda/
 # Git worktrees
 .worktrees/
 
+# Scratch that has been committed by accident before: gpu2.log/gpu3.log were GPU probe
+# output and in.fastq a 2-record hand test, all three tracked from an old commit until
+# they were removed. Root-level only, so real fixtures like fuzz/seeds/*.qz are unaffected.
+/*.log
+/in.fastq
+
+# superpowers review scratch — untracked working state, never part of a commit
+.superpowers/
+
 # IDE / build
 .vscode/
 .idea/
@@ -23,6 +32,9 @@ cmake-build-*/
 test_data/
 *.qz
 !crates/qz-lib/tests/fixtures/*.qz
+# ...and in fixture SUBdirectories (e.g. cluster_v1/, the pre-archive_type-5
+# cluster archives that can never be regenerated once that change landed).
+!crates/qz-lib/tests/fixtures/**/*.qz
 decompressed*.fastq
 test_*_decompressed.fastq
 target/

@@ -50,6 +50,9 @@ enum Commands {
     /// Internal: one NUMA compress worker (hidden — not a stable interface).
     #[command(name = "_numa-compress-worker", hide = true)]
     NumaCompressWorker(NumaCompressWorkerArgs),
+    /// Internal: one NUMA verify worker (hidden — not a stable interface).
+    #[command(name = "_numa-verify-worker", hide = true)]
+    NumaVerifyWorker(NumaVerifyWorkerArgs),
 }
 
 /// Quality mode (subset exposed in CLI)
@@ -59,39 +62,62 @@ enum CliQualityMode {
     Lossless,
     /// Illumina 8-level binning
     IlluminaBin,
-    /// Discard quality scores entirely
+    /// Discard quality scores entirely — decompresses to FASTA (see `--to-fasta`)
     Discard,
 }
 
-/// GPU acceleration mode (cuda builds only — the flag is absent from CPU builds).
-#[cfg(feature = "cuda")]
+/// GPU acceleration mode. Present in EVERY build: the default binary links no CUDA but
+/// still reaches the GPU inverse BWT at runtime through the optional `libqz_gpu.so`
+/// plugin, so operators need the same control there as in a `--features cuda` build.
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 enum GpuMode {
-    /// Use the GPU BWT, falling back to the CPU per-block on failure (default).
+    /// Use the GPU BWT when a backend is available, falling back to the CPU (default).
     Auto,
-    /// Force the CPU BWT even though this binary was built with GPU support.
+    /// Force the CPU BWT even when a GPU backend is available.
     Off,
-    /// Error at startup if no usable CUDA device is present (no silent CPU fallback).
+    /// Error at startup if no usable GPU backend is present (no silent CPU fallback).
     Require,
+}
+
+/// Which BWT direction the invoking subcommand runs. `Encode` and `Decode` differ only
+/// in the portable build, whose plugin is decode-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuStage {
+    Encode,
+    Decode,
 }
 
 /// Apply `--gpu` by setting `QZ_GPU` for this process (and, via the inherited environment,
 /// any NUMA worker processes it spawns), and enforcing `require`. Must run before any
 /// compression and before the NUMA driver forks workers — the call sites place it right
 /// after argument parsing, while still single-threaded, so the `set_var` is sound.
-#[cfg(feature = "cuda")]
-fn apply_gpu_mode(mode: GpuMode) -> anyhow::Result<()> {
+///
+/// Setting the env var, rather than threading a flag through the library, is what makes
+/// the mode reach NUMA workers: they are separate processes that inherit it.
+///
+/// `stage` says which BWT direction this subcommand actually runs. It matters because the
+/// portable build's runtime plugin is DECODE-ONLY: on `compress` there, `require` must not
+/// claim a guarantee it cannot give, nor abort a run the GPU would never have touched.
+fn apply_gpu_mode(mode: GpuMode, stage: GpuStage) -> anyhow::Result<()> {
     match mode {
-        // Respect an inherited/explicit QZ_GPU (default: GPU on).
+        // Respect an inherited/explicit QZ_GPU (default: GPU on where a backend exists).
         GpuMode::Auto => {}
+        // SAFETY: single-threaded here — before the rayon pool and before NUMA forks.
         GpuMode::Off => unsafe { std::env::set_var("QZ_GPU", "off") },
         GpuMode::Require => {
-            unsafe { std::env::set_var("QZ_GPU", "on") };
-            if !qz_lib::compression::bsc::cuda_device_available() {
+            if stage == GpuStage::Encode && !qz_lib::compression::bsc::gpu_accelerates_encode() {
                 anyhow::bail!(
-                    "--gpu require: no usable CUDA device detected (cudaMemGetInfo failed). \
-                     Omit --gpu require to allow the CPU-BWT fallback."
+                    "--gpu require: this build never uses the GPU for compression — its runtime \
+                     plugin accelerates only the inverse BWT (decompress/verify), so the \
+                     guarantee cannot be met no matter what hardware is present. Rebuild with \
+                     `--features cuda` for GPU compression, or drop `--gpu require`."
                 );
+            }
+            // SAFETY: as above.
+            unsafe { std::env::set_var("QZ_GPU", "on") };
+            // Must follow the set_var: the backend check caches the runtime gate.
+            if !qz_lib::compression::bsc::gpu_backend_usable() {
+                anyhow::bail!(qz_lib::compression::bsc::gpu_require_error());
             }
         }
     }
@@ -120,9 +146,12 @@ struct CompressArgs {
     #[arg(long)]
     fasta: bool,
 
-    /// Do not preserve quality values
-    #[arg(long)]
-    no_quality: bool,
+    /// Drop quality scores and write FASTA on decompress. Quality-less records cannot
+    /// be valid FASTQ (a FASTQ quality line must match its sequence length), so the
+    /// archive decodes to `>id` + sequence. Same effect as `--quality-mode discard`,
+    /// and implied by `--fasta` input.
+    #[arg(long, alias = "no-quality")]
+    to_fasta: bool,
 
     /// Quality compression mode
     #[arg(short, long, value_enum, default_value = "lossless")]
@@ -130,8 +159,13 @@ struct CompressArgs {
 
     /// Ultra compression with optional level (1-3, default: auto).
     /// Level 1: fast (~8 GB RAM)
+    /// Level 2: balanced (~12 GB RAM)
     /// Level 3: high (~17 GB RAM)
     /// Auto mode selects the highest level that fits available RAM.
+    /// Compresses several big blocks at once: up to threads/12, and no more than
+    /// its memory estimate for the input keeps inside the level's figure (at most
+    /// 4, 3, 2 for levels 1, 2, 3; long reads get fewer). Auto mode fits the count
+    /// to 80% of free RAM instead (at most 6, 5, 3). A lower -t uses less RAM.
     #[arg(long, value_name = "LEVEL", default_missing_value = "0", num_args = 0..=1)]
     ultra: Option<u8>,
 
@@ -191,10 +225,11 @@ struct CompressArgs {
           conflicts_with_all = ["ultra", "reference"])]
     cluster: Option<String>,
 
-    /// GPU acceleration mode (only present in `--features cuda` builds): auto = use the GPU
-    /// BWT, falling back to CPU per-block (default); off = force the CPU BWT; require = error
-    /// at startup if no usable CUDA device. Output is byte-identical regardless.
-    #[cfg(feature = "cuda")]
+    /// GPU acceleration: auto = use the GPU BWT when a backend is available, falling back
+    /// to CPU per-block (default); off = force the CPU BWT; require = error at startup if
+    /// no usable GPU backend. Output is byte-identical regardless. Note the default build's
+    /// runtime plugin is decode-only, so it does not speed up compress; a `--features cuda`
+    /// build also runs the forward BWT on the GPU.
     #[arg(long, value_enum, default_value_t = GpuMode::Auto)]
     gpu: GpuMode,
 }
@@ -247,9 +282,11 @@ struct DecompressArgs {
           value_parser = numa::parse_numa_mode)]
     numa: numa::NumaMode,
 
-    /// GPU acceleration mode (only present in `--features cuda` builds): auto (default) | off |
-    /// require. Selects the BWT backend used during decode; output is byte-identical.
-    #[cfg(feature = "cuda")]
+    /// GPU acceleration: auto (default) | off | require. Selects the BWT backend used
+    /// during decode; output is byte-identical. In the default build this needs the
+    /// optional libqz_gpu.so plugin. The GPU speeds up the decode COMPUTE (measured
+    /// ~-14% on `qz verify`); decompressing to a file also pays the output write, so the
+    /// end-to-end saving here is smaller.
     #[arg(long, value_enum, default_value_t = GpuMode::Auto)]
     gpu: GpuMode,
 }
@@ -273,6 +310,22 @@ struct VerifyArgs {
     /// not compute the deep CRC32 over the reconstructed FASTQ bytes.
     #[arg(long)]
     fast: bool,
+
+    /// GPU acceleration: auto (default) | off | require. A deep verify runs the FULL
+    /// BSC decode, so it is the operation the GPU inverse BWT helps most (and the
+    /// cleanest way to measure it — no output file to dilute the timing). Ignored
+    /// under --fast, which never invokes BSC.
+    #[arg(long, value_enum, default_value_t = GpuMode::Auto)]
+    gpu: GpuMode,
+
+    /// NUMA multi-process verify: 'auto' (default; shards only on real NUMA hardware),
+    /// 'off', or an explicit worker count N. Each worker deep-verifies a chunk RANGE
+    /// and returns a partial CRC32; the parent splices them back into the same
+    /// whole-archive checksum an in-process verify reports. Applies to paired-reference
+    /// archives only (the sole range-scoped deep-verify seam) and never to --fast.
+    #[arg(long, value_name = "auto|off|N", default_value = "auto",
+          value_parser = numa::parse_numa_mode)]
+    numa: numa::NumaMode,
 }
 
 #[derive(Parser)]
@@ -324,52 +377,104 @@ struct IndexArgs {
 
 #[derive(Parser)]
 struct NumaWorkerArgs {
-    #[arg(long)] input: PathBuf,
-    #[arg(long)] chunk_start: u32,
-    #[arg(long)] chunk_end: u32,
-    #[arg(long)] node: u32,
-    #[arg(long)] threads: usize,
+    #[arg(long)]
+    input: PathBuf,
+    #[arg(long)]
+    chunk_start: u32,
+    #[arg(long)]
+    chunk_end: u32,
+    #[arg(long)]
+    node: u32,
+    #[arg(long)]
+    threads: usize,
     /// Boolean SWITCH (present iff gzipped) — never `--gzipped <value>`.
-    #[arg(long)] gzipped: bool,
-    #[arg(long)] gzip_level: u32,
+    #[arg(long)]
+    gzipped: bool,
+    #[arg(long)]
+    gzip_level: u32,
     /// This worker's index in the shard (for test-hook failure targeting).
-    #[arg(long)] worker_id: u32,
+    #[arg(long)]
+    worker_id: u32,
     /// 1 part path (single-end) or 2 (paired/reference R1,R2).
-    #[arg(long = "out-part")] out_parts: Vec<PathBuf>,
+    #[arg(long = "out-part")]
+    out_parts: Vec<PathBuf>,
     /// Byte offset(s) in the shared output file(s) where this shard's region begins —
     /// one per `--out-part` for direct-write (single-end: 1; paired: 2, R1/R2),
     /// positionally paired with `--out-region-len`. Empty ⇒ part-file path.
-    #[arg(long = "out-base-offset")] out_base_offsets: Vec<u64>,
+    #[arg(long = "out-base-offset")]
+    out_base_offsets: Vec<u64>,
     /// Byte length(s) of this shard's direct-write region(s), one per `--out-part`
     /// (positionally paired with `--out-base-offset`).
-    #[arg(long = "out-region-len")] out_region_lens: Vec<u64>,
+    #[arg(long = "out-region-len")]
+    out_region_lens: Vec<u64>,
+}
+
+/// One NUMA verify worker: deep-verify chunks `[chunk_start, chunk_end)` and write the
+/// per-mate `(crc32, bytes)` digest to `--result`. Writes no FASTQ.
+#[derive(Parser)]
+struct NumaVerifyWorkerArgs {
+    #[arg(long)]
+    input: PathBuf,
+    #[arg(long)]
+    chunk_start: u32,
+    #[arg(long)]
+    chunk_end: u32,
+    #[arg(long)]
+    node: u32,
+    #[arg(long)]
+    threads: usize,
+    /// This worker's index in the shard (for test-hook failure targeting).
+    #[arg(long)]
+    worker_id: u32,
+    /// Where to write this shard's fixed-width digest for the parent to fold.
+    #[arg(long)]
+    result: PathBuf,
 }
 
 #[derive(Parser)]
 struct NumaCompressWorkerArgs {
-    #[arg(long)] input: PathBuf,            // R1 (or single)
-    #[arg(long)] input2: Option<PathBuf>,   // R2 (paired; Task 13)
-    #[arg(long)] byte_start: u64,
-    #[arg(long)] byte_end: u64,
-    #[arg(long)] byte_start2: Option<u64>,
-    #[arg(long)] byte_end2: Option<u64>,
-    #[arg(long)] node: u32,
-    #[arg(long)] threads: usize,
-    #[arg(long)] output: PathBuf,           // this shard's part archive
-    #[arg(long)] worker_id: u32,
-    #[arg(long)] plan: String,              // serialized PlanOverride (JSON)
-    #[arg(long)] working_dir: PathBuf,
+    #[arg(long)]
+    input: PathBuf, // R1 (or single)
+    #[arg(long)]
+    input2: Option<PathBuf>, // R2 (paired; Task 13)
+    #[arg(long)]
+    byte_start: u64,
+    #[arg(long)]
+    byte_end: u64,
+    #[arg(long)]
+    byte_start2: Option<u64>,
+    #[arg(long)]
+    byte_end2: Option<u64>,
+    #[arg(long)]
+    node: u32,
+    #[arg(long)]
+    threads: usize,
+    #[arg(long)]
+    output: PathBuf, // this shard's part archive
+    #[arg(long)]
+    worker_id: u32,
+    #[arg(long)]
+    plan: String, // serialized PlanOverride (JSON)
+    #[arg(long)]
+    working_dir: PathBuf,
     // Compress flags needed to rebuild CompressConfig (single-end Phase 1):
-    #[arg(long)] fasta: bool,
-    #[arg(long)] no_quality: bool,
-    #[arg(long)] fast: bool,
+    #[arg(long)]
+    fasta: bool,
+    #[arg(long)]
+    no_quality: bool,
+    #[arg(long)]
+    fast: bool,
     /// Optional advanced-options JSON (serialized AdvancedOptions); empty = default.
-    #[arg(long)] advanced: Option<String>,
+    #[arg(long)]
+    advanced: Option<String>,
     // Reference-mode shard (reference compress sharding): the FASTA + window/fast so the
     // worker rebuilds config.reference and compress_byte_range takes the reference arm.
-    #[arg(long)] reference: Option<PathBuf>,
-    #[arg(long, default_value_t = 4)] reference_window: u32,
-    #[arg(long)] reference_fast: bool,
+    #[arg(long)]
+    reference: Option<PathBuf>,
+    #[arg(long, default_value_t = 4)]
+    reference_window: u32,
+    #[arg(long)]
+    reference_fast: bool,
 }
 
 impl VerifyArgs {
@@ -394,9 +499,9 @@ impl CompressArgs {
                 self.quality_mode
             );
         }
-        if self.no_quality && self.quality_mode != CliQualityMode::Lossless {
+        if self.to_fasta && self.quality_mode != CliQualityMode::Lossless {
             anyhow::bail!(
-                "--no-quality is incompatible with --quality-mode {:?} (choose one)",
+                "--to-fasta is incompatible with --quality-mode {:?} (choose one)",
                 self.quality_mode
             );
         }
@@ -430,9 +535,15 @@ impl CompressArgs {
 
         let cluster = match self.cluster.as_deref() {
             None => None,
-            Some("fast") => Some(qz_lib::cli::ClusterOptions { level: qz_lib::cli::ClusterLevel::Fast }),
-            Some("balanced") => Some(qz_lib::cli::ClusterOptions { level: qz_lib::cli::ClusterLevel::Balanced }),
-            Some("max") => Some(qz_lib::cli::ClusterOptions { level: qz_lib::cli::ClusterLevel::Max }),
+            Some("fast") => Some(qz_lib::cli::ClusterOptions {
+                level: qz_lib::cli::ClusterLevel::Fast,
+            }),
+            Some("balanced") => Some(qz_lib::cli::ClusterOptions {
+                level: qz_lib::cli::ClusterLevel::Balanced,
+            }),
+            Some("max") => Some(qz_lib::cli::ClusterOptions {
+                level: qz_lib::cli::ClusterLevel::Max,
+            }),
             Some(other) => anyhow::bail!("--cluster level must be fast|balanced|max, got {other}"),
         };
 
@@ -445,7 +556,7 @@ impl CompressArgs {
             // FASTA inputs carry no quality data; force quality off so the Auto
             // quality compressor doesn't try (and fail) to encode an empty
             // quality alphabet on large inputs.
-            no_quality: self.no_quality
+            no_quality: self.to_fasta
                 || self.fasta
                 || self.quality_mode == CliQualityMode::Discard,
             quality_mode,
@@ -589,13 +700,50 @@ fn run_numa_worker(a: NumaWorkerArgs) -> Result<()> {
             // A direct-write integrity failure (bad table/region/overrun) is
             // distinguishable so the parent's `auto` mode can clean up and fall
             // back to in-process decode. Any other error is a genuine failure.
-            if e.downcast_ref::<qz_lib::compression::DirectWriteIntegrityError>().is_some() {
+            if e.downcast_ref::<qz_lib::compression::DirectWriteIntegrityError>()
+                .is_some()
+            {
                 eprintln!("numa worker: {e}");
                 std::process::exit(4);
             }
             Err(e)
         }
     }
+}
+
+// Verify-worker exit codes (parent classifies, same table as the decode worker):
+// 0 ok; 1 general Err / forced test failure; 3 NUMA pin failure (parent auto-mode
+// falls back to an in-process verify).
+//
+// This worker writes NO output stream -- only a fixed-width digest the parent folds.
+// It therefore cannot fail "visibly": a worker that exits 0 having written a short or
+// empty digest would splice into the parent's CRC as the identity element. The digest
+// is written in ONE `write` of a magic-prefixed fixed-width record precisely so the
+// parent can tell "nothing" apart from "zero".
+fn run_numa_verify_worker(a: NumaVerifyWorkerArgs) -> Result<()> {
+    numa::pin::worker_test_hooks(a.worker_id, "verify worker");
+    numa::pin::pin_worker_to_node(a.node);
+
+    let (r1, r2) = qz_lib::compression::verify_reference_range(
+        &a.input,
+        a.chunk_start,
+        a.chunk_end,
+        a.threads,
+    )?;
+
+    // Debug-only hook: report an EMPTY shard while still exiting 0, so the parent's
+    // size-table cross-check is provably the thing that catches silent under-coverage
+    // (the fold alone would accept it).
+    #[cfg(debug_assertions)]
+    let (r1, r2) = if std::env::var_os("QZ_VERIFY_EMPTY_DIGEST").is_some() {
+        ((0, 0), (0, 0))
+    } else {
+        (r1, r2)
+    };
+
+    std::fs::write(&a.result, numa::verify_driver::encode_result(r1, r2))
+        .map_err(|e| anyhow::anyhow!("verify worker: write digest {:?}: {e}", a.result))?;
+    Ok(())
 }
 
 // Compress-worker exit codes (parent classifies): 0 ok; 1 general Err / forced test
@@ -613,13 +761,18 @@ fn run_numa_compress_worker(a: NumaCompressWorkerArgs) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("worker: bad --plan JSON: {e}"))?;
 
     let mut inputs = vec![a.input.clone()];
-    let mut ranges = vec![qz_lib::compression::ByteRange { start: a.byte_start, end: a.byte_end }];
+    let mut ranges = vec![qz_lib::compression::ByteRange {
+        start: a.byte_start,
+        end: a.byte_end,
+    }];
     if let Some(input2) = a.input2.clone() {
         inputs.push(input2);
-        let s2 = a.byte_start2.ok_or_else(|| anyhow::anyhow!(
-            "worker: --input2 given but --byte-start2 missing"))?;
-        let e2 = a.byte_end2.ok_or_else(|| anyhow::anyhow!(
-            "worker: --input2 given but --byte-end2 missing"))?;
+        let s2 = a
+            .byte_start2
+            .ok_or_else(|| anyhow::anyhow!("worker: --input2 given but --byte-start2 missing"))?;
+        let e2 = a
+            .byte_end2
+            .ok_or_else(|| anyhow::anyhow!("worker: --input2 given but --byte-end2 missing"))?;
         ranges.push(qz_lib::compression::ByteRange { start: s2, end: e2 });
     }
     let config = CompressConfig {
@@ -633,16 +786,23 @@ fn run_numa_compress_worker(a: NumaCompressWorkerArgs) -> Result<()> {
         quality_mode: LibQualityMode::Lossless,
         ultra: None,
         force: true, // part file lives in a private TempDir
-        advanced: { let mut adv = advanced; adv.bsc_static |= a.fast; adv },
+        advanced: {
+            let mut adv = advanced;
+            adv.bsc_static |= a.fast;
+            adv
+        },
         // Workers are load-only: the parent driver ensured the index before spawning,
         // so a worker must never silently rebuild — require it when in reference mode.
         require_prebuilt_index: a.reference.is_some(),
-        reference: a.reference.clone().map(|reference| qz_lib::cli::ReferenceOptions {
-            reference,
-            reference_index: None,
-            reference_fast: a.reference_fast,
-            reference_window: a.reference_window as usize,
-        }),
+        reference: a
+            .reference
+            .clone()
+            .map(|reference| qz_lib::cli::ReferenceOptions {
+                reference,
+                reference_index: None,
+                reference_fast: a.reference_fast,
+                reference_window: a.reference_window as usize,
+            }),
         cluster: None,
     };
     qz_lib::compression::compress_byte_range(&config, &ranges, &plan)
@@ -669,8 +829,7 @@ fn run(cli: Cli) -> Result<()> {
             info!("Starting compression...");
             let mode = args.numa; // not copied into CompressConfig
             let build_index = args.build_index; // CLI-only policy; not in CompressConfig
-            #[cfg(feature = "cuda")]
-            apply_gpu_mode(args.gpu)?; // CLI-only; sets QZ_GPU before the NUMA driver forks
+            apply_gpu_mode(args.gpu, GpuStage::Encode)?; // sets QZ_GPU before the NUMA fork
             let config = args.into_config()?;
             numa::compress_driver::compress_with_numa(mode, &config, build_index)?;
             info!("Compression complete!");
@@ -679,8 +838,7 @@ fn run(cli: Cli) -> Result<()> {
             info!("Starting decompression...");
             let mode = args.numa;
             let interleaved = args.interleaved; // CLI-only; not copied into the config
-            #[cfg(feature = "cuda")]
-            apply_gpu_mode(args.gpu)?; // CLI-only; sets QZ_GPU before the NUMA driver forks
+            apply_gpu_mode(args.gpu, GpuStage::Decode)?; // sets QZ_GPU before the NUMA fork
             let config = args.into_config(); // numa/interleaved are NOT copied into the config
             if interleaved {
                 // Interleaved merges both mates into one stream → in-process single-sink
@@ -697,11 +855,24 @@ fn run(cli: Cli) -> Result<()> {
         Commands::NumaCompressWorker(a) => {
             run_numa_compress_worker(a)?;
         }
+        Commands::NumaVerifyWorker(a) => {
+            run_numa_verify_worker(a)?;
+        }
         Commands::Verify(args) => {
             info!("Verifying archive...");
+            // `--fast` verifies CRC32s only and never invokes BSC, so the BWT backend is
+            // irrelevant — honour the flag's documented "ignored under --fast" and skip the
+            // probe entirely, rather than failing `--fast --gpu require` for a GPU that
+            // would never have been used.
+            if !args.fast {
+                apply_gpu_mode(args.gpu, GpuStage::Decode)?; // must precede any BSC work
+            }
             let input_display = args.input.display().to_string();
+            let mode = args.numa; // not copied into VerifyConfig
             let config = args.into_config();
-            let result = qz_lib::compression::verify(&config)?;
+            // Sharded or in-process, this returns the SAME VerifyResult -- the printed
+            // CRC32 is the whole-archive checksum either way.
+            let result = numa::verify_driver::verify_with_numa(mode, &config)?;
 
             // Encoding name is derived from the library's single source of truth
             // so it can't drift out of sync when new encoding types are added.
@@ -800,7 +971,9 @@ fn run(cli: Cli) -> Result<()> {
                 // Reference merge re-derives the coverage globals from the FASTA, so it
                 // needs a seekable file output (not stdout).
                 if args.output.as_os_str() == "-" {
-                    anyhow::bail!("qz merge --reference cannot stream to stdout (re-derives globals)");
+                    anyhow::bail!(
+                        "qz merge --reference cannot stream to stdout (re-derives globals)"
+                    );
                 }
                 qz_lib::compression::merge_reference_archives_to_path(
                     &args.inputs,
@@ -952,14 +1125,28 @@ mod tests {
     #[test]
     fn numa_compress_worker_subcommand_parses() {
         let cli = Cli::try_parse_from([
-            "qz", "_numa-compress-worker",
-            "--input", "in.fastq",
-            "--byte-start", "0", "--byte-end", "100",
-            "--node", "1", "--threads", "8",
-            "--output", "w0.qz", "--worker-id", "0",
-            "--plan", "{}",
-            "--working-dir", ".",
-        ]).expect("worker subcommand must parse");
+            "qz",
+            "_numa-compress-worker",
+            "--input",
+            "in.fastq",
+            "--byte-start",
+            "0",
+            "--byte-end",
+            "100",
+            "--node",
+            "1",
+            "--threads",
+            "8",
+            "--output",
+            "w0.qz",
+            "--worker-id",
+            "0",
+            "--plan",
+            "{}",
+            "--working-dir",
+            ".",
+        ])
+        .expect("worker subcommand must parse");
         match cli.command {
             Commands::NumaCompressWorker(a) => {
                 assert_eq!(a.byte_start, 0);
@@ -969,5 +1156,31 @@ mod tests {
             }
             _ => panic!("expected NumaCompressWorker"),
         }
+    }
+
+    /// mimalloc must be built with its `no_thp` feature (see this crate's Cargo.toml),
+    /// so that it does not mark its arenas `MADV_HUGEPAGE`. With the mark, every first
+    /// touch of arena memory makes the kernel try to assemble a 2 MiB page on the spot;
+    /// on a machine whose memory is fragmented the attempt fails and the thread stalls
+    /// in compaction. A dependency feature is invisible to the type system and is lost
+    /// silently if that line of Cargo.toml is rewritten, so read the result back from
+    /// the kernel: no mapping of this process may carry the huge-page advice flag
+    /// (`hg` in `VmFlags`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn allocator_does_not_advise_huge_pages() {
+        // Enough heap that mimalloc has reserved an arena, whatever the harness did.
+        let heap = vec![1u8; 64 << 20];
+        std::hint::black_box(&heap);
+        let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+        let advised = smaps
+            .lines()
+            .filter(|line| line.starts_with("VmFlags:"))
+            .filter(|line| line.split_ascii_whitespace().any(|flag| flag == "hg"))
+            .count();
+        assert_eq!(
+            advised, 0,
+            "{advised} mapping(s) carry MADV_HUGEPAGE: is mimalloc still built with `no_thp`?"
+        );
     }
 }

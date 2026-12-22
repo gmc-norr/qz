@@ -6,6 +6,7 @@ use std::sync::Once;
 
 use qz_lib::cli::{CompressConfig, DecompressConfig, QualityMode, VerifyConfig};
 use qz_lib::compression;
+use qz_lib::compression::{ArchiveKind, OutputContract};
 
 // Pooling global allocator for the Python extension, matching the `qz` CLI
 // (see qz-cli/src/main.rs). Compress allocates a fresh ~25 MB output buffer per
@@ -264,36 +265,51 @@ fn decompress(
         ));
     }
 
+    // ONE classification for the whole call. Every branch below reads `kind`, and the
+    // library entry points take the resolved kind, so nothing here re-reads the header
+    // -- the chained `is_*_archive` predicates this replaced cost one open+read each,
+    // up to three before decode opened the file a fourth time.
+    //
+    // `None` means "not a v5 archive by path": a legacy file, or stdin. Both fall
+    // through to `decompress_with_kind`, which rejects the former with a recompress
+    // hint and spools the latter -- exactly as the predicates' `Ok(false)` did.
+    let kind = ArchiveKind::of(&config.input)
+        .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
+
     // Interleaved decode merges a two-mate archive (paired type 1 / paired-reference
     // type 2) into ONE output stream, so it IS single-output: route it here instead of
     // the two-file rejection below. The library validates the archive shape (single-end
     // / cluster → clear error).
     if interleaved {
-        return run_guarded(|| py.allow_threads(|| compression::decompress_interleaved(&config)));
+        return run_guarded(|| {
+            py.allow_threads(|| compression::decompress_interleaved_with_kind(&config, kind))
+        });
     }
 
     // Split decode writes the two mates to SEPARATE files, using `output` as a prefix
     // (`<output>_R1.fastq` / `<output>_R2.fastq`) exactly like `qz decompress -o <prefix>`.
-    // Only paired (type 1) and paired-reference (type 2) produce two files; `compression::
-    // decompress` already expands the single output[0] prefix into the two mate paths, so
-    // we just skip the two-file rejection below and let it run. Single-output archives
-    // (single-end, single-end-reference, single-end cluster) and paired cluster (which
-    // needs two exact paths, not a prefix) error with a clear hint.
+    // That prefix expansion is precisely the `Prefix` output contract (paired type 1 and
+    // paired-reference type 2); `compression::decompress_with_kind` performs it, so we
+    // just skip the two-file rejection below and let it run. `TwoExact` (paired cluster)
+    // needs two exact paths, not a prefix, and `Single` archives have nothing to split;
+    // both error with a clear hint, as does a non-v5 archive (`None`).
     if split {
-        if qz_lib::compression::is_paired_archive(&config.input)
-            .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?
-            || qz_lib::compression::is_reference_archive(&config.input)
-                .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?
-        {
-            return run_guarded(|| py.allow_threads(|| compression::decompress(&config)));
-        }
-        if qz_lib::compression::is_cluster_paired_archive(&config.input)
-            .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?
-        {
-            return Err(PyRuntimeError::new_err(
-                "paired cluster archives must be decompressed with the CLI \
-                 (`qz decompress -o <R1> <R2>`), not split",
-            ));
+        match kind.map(ArchiveKind::output_contract) {
+            Some(OutputContract::Prefix) => {
+                return run_guarded(|| {
+                    py.allow_threads(|| compression::decompress_with_kind(&config, kind))
+                });
+            }
+            Some(OutputContract::TwoExact) => {
+                return Err(PyRuntimeError::new_err(
+                    "paired cluster archives must be decompressed with the CLI \
+                     (`qz decompress -o <R1> <R2>`), not split",
+                ));
+            }
+            // `Single`, and `None` (legacy / stdin): nothing to split. Named
+            // exhaustively — no catch-all — so a new `OutputContract` variant breaks
+            // the build here instead of silently falling into the bail below.
+            Some(OutputContract::Single) | None => {}
         }
         return Err(PyRuntimeError::new_err(
             "split=True is only valid for paired (type 1) or paired-reference (type 2) \
@@ -302,40 +318,54 @@ fn decompress(
     }
 
     // The non-interleaved Python decode API is single-output; archives that reconstruct
-    // two FASTQ files — paired (type 1), reference (type 2), and PAIRED cluster (type 3
-    // with mate-2 entries) — must go through the CLI (or `interleaved=True` above for
-    // paired/reference). Reject them explicitly rather than letting
-    // `compression::decompress` write two files or fail deep in decode with a confusing
-    // message. Single-end cluster (type 3, one output) and single-end reference (type 4,
-    // one output) decode fine through this single-output API and are intentionally NOT
-    // rejected. A legacy (non-v5) archive returns `Ok(false)` from these predicates and
-    // instead hits the recompress-hint bail inside `compression::decompress`.
-    if qz_lib::compression::is_reference_archive(&config.input)
-        .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?
-    {
-        return Err(PyRuntimeError::new_err(
-            "reference archives must be decompressed with the CLI (`qz decompress -o <prefix>`), \
-             or pass interleaved=True for a single interleaved FASTQ",
-        ));
-    }
-    if qz_lib::compression::is_paired_archive(&config.input)
-        .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?
-    {
-        return Err(PyRuntimeError::new_err(
-            "paired archives must be decompressed with the CLI (`qz decompress -o <prefix>`), \
-             or pass interleaved=True for a single interleaved FASTQ",
-        ));
-    }
-    if qz_lib::compression::is_cluster_paired_archive(&config.input)
-        .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?
-    {
-        return Err(PyRuntimeError::new_err(
-            "paired cluster archives must be decompressed with the CLI (`qz decompress -o <prefix>`)",
-        ));
+    // two FASTQ files — paired (type 1), reference (type 2), and paired cluster (type 5)
+    // — must go through the CLI (or `interleaved=True` above for paired/reference).
+    // Reject them explicitly rather than letting `compression::decompress_with_kind`
+    // write two files or fail deep in decode with a confusing message. Single-end
+    // cluster (type 3, one output) and single-end reference (type 4, one output) decode
+    // fine through this single-output API and are intentionally NOT rejected. A legacy
+    // (non-v5) archive classifies as `None` and instead hits the recompress-hint bail
+    // inside `compression::decompress_with_kind`.
+    //
+    // Paired and paired-reference share the `Prefix` contract but not the message, so
+    // the rejection is per-kind. Matched EXHAUSTIVELY, with no catch-all: `ArchiveKind`
+    // promises that "every `match` that forgets it fails to compile", and a catch-all
+    // here was fail-open — a future kind carrying the `Prefix` contract would have
+    // fallen straight through to `decompress_with_kind` and made this single-output API
+    // write two files. Each arm's grouping is the kind's `output_contract()`; naming the
+    // kinds (not the contract) is what makes a NEW kind a compile error.
+    match kind {
+        // `OutputContract::Prefix`.
+        Some(ArchiveKind::PairedRef) => {
+            return Err(PyRuntimeError::new_err(
+                "reference archives must be decompressed with the CLI (`qz decompress -o <prefix>`), \
+                 or pass interleaved=True for a single interleaved FASTQ",
+            ));
+        }
+        Some(ArchiveKind::Paired) => {
+            return Err(PyRuntimeError::new_err(
+                "paired archives must be decompressed with the CLI (`qz decompress -o <prefix>`), \
+                 or pass interleaved=True for a single interleaved FASTQ",
+            ));
+        }
+        // `OutputContract::TwoExact` — two exact `-o` paths, which this API cannot
+        // express. The hint names that shape; `-o <prefix>` is the `Prefix` rule and
+        // the CLI rejects it for this kind.
+        Some(ArchiveKind::ClusterPaired) => {
+            return Err(PyRuntimeError::new_err(
+                "paired cluster archives must be decompressed with the CLI (`qz decompress -o <R1> <R2>`)",
+            ));
+        }
+        // `OutputContract::Single` — these decode fine through this API — and `None`
+        // (legacy / stdin), which `decompress_with_kind` handles with its own bail.
+        Some(ArchiveKind::SingleEnd)
+        | Some(ArchiveKind::ClusterSingle)
+        | Some(ArchiveKind::SingleRef)
+        | None => {}
     }
 
     // See compress() above for the GIL rationale.
-    run_guarded(|| py.allow_threads(|| compression::decompress(&config)))
+    run_guarded(|| py.allow_threads(|| compression::decompress_with_kind(&config, kind)))
 }
 
 /// Verify a QZ archive's integrity, without writing any output file.

@@ -3,8 +3,10 @@ use crate::compression::archive::{ArchiveHeader, CHUNK_FLAG_FQZ_QUALITY, ChunkHe
 use crate::compression::md_codec;
 use crate::compression::streams::{self, ChunkConsensus, NUM_STREAMS};
 use crate::io::bam::BamWriter;
+use crate::limits::{MAX_RAW_STREAM_BYTES, MAX_REF_SPAN, MAX_SAM_HEADER_BYTES};
 use anyhow::{Context, Result};
 use flate2::Crc;
+use qz_lib::bounded_read;
 use qz_lib::compression::bsc;
 use qz_lib::compression::fqzcomp;
 use std::collections::{BTreeMap, VecDeque};
@@ -68,54 +70,6 @@ fn validate_alignment_fields(
         anyhow::bail!("record {rec_i}: pos {pos} < -1");
     }
     Ok(())
-}
-
-/// Read a little-endian i32 from a stream at the given offset, advancing it by 4.
-/// Returns an error if the stream is too short.
-#[inline]
-fn read_i32(stream: &[u8], off: &mut usize, name: &str) -> Result<i32> {
-    let end = off
-        .checked_add(4)
-        .filter(|&e| e <= stream.len())
-        .ok_or_else(|| anyhow::anyhow!("Truncated {name} stream at offset {}", *off))?;
-    let val = i32::from_le_bytes(stream[*off..end].try_into().unwrap());
-    *off = end;
-    Ok(val)
-}
-
-/// Read a little-endian u16 from a stream at the given offset, advancing it by 2.
-#[inline]
-fn read_u16(stream: &[u8], off: &mut usize, name: &str) -> Result<u16> {
-    let end = off
-        .checked_add(2)
-        .filter(|&e| e <= stream.len())
-        .ok_or_else(|| anyhow::anyhow!("Truncated {name} stream at offset {}", *off))?;
-    let val = u16::from_le_bytes(stream[*off..end].try_into().unwrap());
-    *off = end;
-    Ok(val)
-}
-
-/// Read a little-endian u32 from a stream at the given offset, advancing it by 4.
-#[inline]
-fn read_u32(stream: &[u8], off: &mut usize, name: &str) -> Result<u32> {
-    let end = off
-        .checked_add(4)
-        .filter(|&e| e <= stream.len())
-        .ok_or_else(|| anyhow::anyhow!("Truncated {name} stream at offset {}", *off))?;
-    let val = u32::from_le_bytes(stream[*off..end].try_into().unwrap());
-    *off = end;
-    Ok(val)
-}
-
-/// Read a single byte from a stream at the given offset, advancing it by 1.
-#[inline]
-fn read_byte(stream: &[u8], off: &mut usize, name: &str) -> Result<u8> {
-    if *off >= stream.len() {
-        anyhow::bail!("Truncated {name} stream at offset {}", *off);
-    }
-    let val = stream[*off];
-    *off += 1;
-    Ok(val)
 }
 
 /// Read all compressed stream data for a chunk from the reader and verify CRC32.
@@ -213,8 +167,9 @@ fn regen_aux(
         // process-aborting allocation (uncatchable — the chunk runs on a thread
         // whose join only recovers unwinding panics, not abort). No single linear
         // alignment legitimately spans this far (far above the largest gene / any
-        // real long read), so reject it as a corrupt archive.
-        const MAX_REF_SPAN: usize = 64 * 1024 * 1024;
+        // real long read), so reject it as a corrupt archive. The threshold is the
+        // ONE shared cap the encode side enforces too, so a span this rejects is a
+        // span no bz encoder could have written — see `limits::MAX_REF_SPAN`.
         if span > MAX_REF_SPAN {
             anyhow::bail!(
                 "regen_aux: implausible reference span {span} from CIGAR (corrupt archive)"
@@ -280,7 +235,12 @@ fn regen_aux(
         let rb = ref_bases
             .as_ref()
             .expect("ref_bases present when md_present");
-        let md = md_codec::regen_md(&cigar, rb, ascii_seq);
+        let md = md_codec::regen_md(&cigar, rb, ascii_seq).ok_or_else(|| {
+            anyhow::anyhow!(
+                "MD regeneration failed during decode: CIGAR walks past the stored \
+                 reference bases or SEQ (archive corrupt)"
+            )
+        })?;
         let out = md_codec::insert_tag(&cur, *b"MD", &md, md_index)
             .ok_or_else(|| anyhow::anyhow!("MD re-insertion failed during decode"))?;
         cur = std::borrow::Cow::Owned(out);
@@ -292,7 +252,26 @@ fn regen_aux(
 /// into per-read ASCII Phred+33, de-reorienting reverse-strand reads using
 /// `strands` (record order). Returns the same Vec<Vec<u8>> contract the old
 /// fqz decoder did, so the record-assembly write path is unchanged.
-fn decompress_quality_fqz_multiblock(blob: &[u8], strands: &[bool]) -> Result<Vec<Vec<u8>>> {
+///
+/// `l_seqs` is each record's sequence length, in the same record order. BAM
+/// guarantees QUAL is exactly `l_seq` bytes, and `l_seq` is reconstructed from the
+/// sequence streams independently of this blob, so summing it over a block gives
+/// the exact number of quality bytes that block must decode to. That is what
+/// bounds `fqz_decompress`'s otherwise unbounded internal allocation — a
+/// `record_count x 64 KiB` heuristic could not, since it both rejected valid long
+/// reads and still permitted gigabytes for a large block.
+fn decompress_quality_fqz_multiblock(
+    blob: &[u8],
+    strands: &[bool],
+    l_seqs: &[usize],
+) -> Result<Vec<Vec<u8>>> {
+    if l_seqs.len() != strands.len() {
+        anyhow::bail!(
+            "fqz quality: {} sequence lengths for {} records",
+            l_seqs.len(),
+            strands.len()
+        );
+    }
     use rayon::prelude::*;
 
     if blob.is_empty() {
@@ -388,19 +367,43 @@ fn decompress_quality_fqz_multiblock(blob: &[u8], strands: &[bool]) -> Result<Ve
                 anyhow::bail!("fqz quality block {b} CRC mismatch — archive corrupt");
             }
         }
-        let (concat, lengths) = fqzcomp::decompress(fqz_blob, spec.record_count)?;
-        if lengths.len() != spec.record_count {
+        let block_l_seqs = &l_seqs[spec.rd_start..spec.rd_start + spec.record_count];
+        // The encoder skips zero-length qualities (fqzcomp cannot represent them), so
+        // the blob holds only the records with `l_seq > 0`. That count is derivable
+        // here without any format field, because `l_seq` is reconstructed from the
+        // SEQUENCE streams rather than from this blob.
+        let n_encoded = block_l_seqs.iter().filter(|&&l| l > 0).count();
+        // Exact bound: this block decodes to the sum of its records' `l_seq` (the
+        // zero-length ones contribute nothing, so the sum is unchanged).
+        let expected_bytes: usize = block_l_seqs.iter().copied().sum();
+        let (concat, lengths) = if n_encoded == 0 {
+            // Every record in this block was `SEQ=*`; the encoder wrote an empty blob.
+            (Vec::new(), Vec::new())
+        } else {
+            fqzcomp::decompress(fqz_blob, n_encoded, expected_bytes)?
+        };
+        if lengths.len() != n_encoded {
             anyhow::bail!(
                 "fqz quality block {b}: {} lengths, expected {}",
                 lengths.len(),
-                spec.record_count
+                n_encoded
             );
         }
         // Strand flags for this block's records (exactly `record_count` long).
         let strands_b = &strands[spec.rd_start..spec.rd_start + spec.record_count];
         let mut reads: Vec<Vec<u8>> = Vec::with_capacity(spec.record_count);
         let mut p = 0usize;
-        for (i, &len) in lengths.iter().enumerate() {
+        // Walk RECORDS, not decoded reads: a zero-length record consumes nothing from
+        // the blob and contributes an empty QUAL, keeping `reads` aligned 1:1 with the
+        // block's records (which is what the assembly path indexes by).
+        let mut next = 0usize;
+        for (i, &rec_l_seq) in block_l_seqs.iter().enumerate() {
+            if rec_l_seq == 0 {
+                reads.push(Vec::new());
+                continue;
+            }
+            let len = lengths[next];
+            next += 1;
             if len < 0 {
                 anyhow::bail!("fqz quality block {b}: negative read length {len}");
             }
@@ -434,74 +437,6 @@ fn decompress_quality_fqz_multiblock(blob: &[u8], strands: &[bool]) -> Result<Ve
     Ok(out)
 }
 
-/// Validate the framing and per-block CRC of a v12 fqzcomp quality blob *without*
-/// running the (expensive) fqz entropy decode. `verify` uses this to catch
-/// corruption in fqz chunks: the per-block CRC covers `record_count ||
-/// fqz_blob`, so a flipped payload byte is detected here even though verify never
-/// reconstructs records. Mirrors the framing walk in
-/// `decompress_quality_fqz_multiblock`; `expected_records` is the chunk's record
-/// count, which the per-block `record_count`s must sum to exactly.
-pub(super) fn validate_fqz_multiblock_framing(blob: &[u8], expected_records: usize) -> Result<()> {
-    if expected_records == 0 {
-        // No quality records: an empty (or absent) blob is the only valid state.
-        if !blob.is_empty() && blob != [0u8; 4] {
-            anyhow::bail!("fqz quality blob non-empty for a 0-record chunk (corrupt archive)");
-        }
-        return Ok(());
-    }
-    if blob.len() < 4 {
-        anyhow::bail!("fqz quality blob too short ({} bytes)", blob.len());
-    }
-    let num_blocks = u32::from_le_bytes(blob[0..4].try_into().unwrap()) as usize;
-    let mut off = 4usize;
-    let mut total_records = 0usize;
-    for b in 0..num_blocks {
-        if off + 12 > blob.len() {
-            anyhow::bail!("fqz quality blob truncated at block {b} header");
-        }
-        let block_len = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap()) as usize;
-        let record_count = u32::from_le_bytes(blob[off + 4..off + 8].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(blob[off + 8..off + 12].try_into().unwrap());
-        off += 12;
-        // Running total can't exceed the chunk's real record count — reject an
-        // over-large block before trusting block_len (CRC is attacker-recomputable,
-        // so this bound must be independent of it).
-        let remaining = expected_records - total_records;
-        if record_count > remaining {
-            anyhow::bail!(
-                "fqz quality block {b}: record_count {record_count} exceeds remaining \
-                 records {remaining} (corrupt archive)"
-            );
-        }
-        let end = off
-            .checked_add(block_len)
-            .filter(|&e| e <= blob.len())
-            .ok_or_else(|| anyhow::anyhow!("fqz quality block {b} overflows blob"))?;
-        let fqz_blob = &blob[off..end];
-        off = end;
-        let mut h = Crc::new();
-        h.update(&(record_count as u32).to_le_bytes());
-        h.update(fqz_blob);
-        if h.sum() != crc {
-            anyhow::bail!("fqz quality block {b} CRC mismatch — archive corrupt");
-        }
-        total_records += record_count;
-    }
-    if off != blob.len() {
-        anyhow::bail!(
-            "fqz quality blob has {} trailing bytes after {num_blocks} blocks",
-            blob.len() - off
-        );
-    }
-    if total_records != expected_records {
-        anyhow::bail!(
-            "fqz quality blocks total {total_records} records, expected {expected_records} \
-             (corrupt archive)"
-        );
-    }
-    Ok(())
-}
-
 /// Reject a chunk header whose `num_records` exceeds what the streams can hold.
 /// The mapq stream stores exactly one byte per record, so its length is an exact
 /// upper bound; this runs before the speculative per-record allocation so an
@@ -514,6 +449,25 @@ fn check_record_count(num_records: usize, mapq_stream_len: usize) -> Result<()> 
         );
     }
     Ok(())
+}
+
+/// Fallibly allocate the per-record `RecordInfo` scratch table.
+///
+/// `check_record_count` bounds `num_records` by the mapq stream length (one byte
+/// per record), but each `RecordInfo` is ~144 bytes, so a large-but-valid-looking
+/// count (whose mapq stream was inflated from a tiny compressed blob) still drives
+/// an allocation up to ~144× the mapq bytes — enough to abort the process via
+/// `handle_alloc_error` (an uncatchable SIGABRT the decode thread's `join` cannot
+/// convert). `try_reserve_exact` turns that into a clean, propagated error instead.
+fn alloc_record_infos(num_records: usize) -> Result<Vec<RecordInfo>> {
+    let mut records: Vec<RecordInfo> = Vec::new();
+    records.try_reserve_exact(num_records).map_err(|_| {
+        anyhow::anyhow!(
+            "chunk claims {num_records} records — cannot allocate the record table \
+             (corrupt archive or insufficient memory)"
+        )
+    })?;
+    Ok(records)
 }
 
 /// Decode one chunk and write its BAM records. `quality_compressed` selects the
@@ -542,7 +496,7 @@ fn decompress_chunk<W: Write>(
 
     // Phase 1 (sequential): parse stream offsets and field values.
     let _t_p1 = Instant::now();
-    let mut records: Vec<RecordInfo> = Vec::with_capacity(num_records);
+    let mut records: Vec<RecordInfo> = alloc_record_infos(num_records)?;
 
     let mut ref_id_off = 0usize;
     let mut pos_off = 0usize;
@@ -564,12 +518,17 @@ fn decompress_chunk<W: Write>(
     let mut prev_ref_id: i32 = 0;
     let mut prev_pos: i32 = 0;
 
+    // These are VALUES, not lengths or counts: a coordinate delta, a FLAG, a TLEN.
+    // Nothing downstream sizes an allocation from them, and there is no plausible
+    // magnitude bound to give them, so they take the plain (truncation-only)
+    // readers — a cap invented for them would only reject valid archives.
     for rec_i in 0..num_records {
-        let delta_ref = read_i32(&decompressed[1], &mut ref_id_off, "ref_id")
-            .with_context(|| format!("record {rec_i}"))?;
+        let delta_ref =
+            bounded_read::read_i32_le(&decompressed[1], &mut ref_id_off, "ref_id stream")
+                .with_context(|| format!("record {rec_i}"))?;
         let ref_id = prev_ref_id.wrapping_add(delta_ref);
 
-        let delta_pos = read_i32(&decompressed[2], &mut pos_off, "pos")
+        let delta_pos = bounded_read::read_i32_le(&decompressed[2], &mut pos_off, "pos stream")
             .with_context(|| format!("record {rec_i}"))?;
         let pos = if delta_ref == 0 {
             prev_pos.wrapping_add(delta_pos)
@@ -579,13 +538,13 @@ fn decompress_chunk<W: Write>(
         prev_ref_id = ref_id;
         prev_pos = pos;
 
-        let mapq = read_byte(&decompressed[3], &mut mapq_off, "mapq")
+        let mapq = bounded_read::read_u8(&decompressed[3], &mut mapq_off, "mapq stream")
             .with_context(|| format!("record {rec_i}"))?;
 
-        let bin_val = read_u16(&decompressed[4], &mut bin_off, "bin")
+        let bin_val = bounded_read::read_u16_le(&decompressed[4], &mut bin_off, "bin stream")
             .with_context(|| format!("record {rec_i}"))?;
 
-        let flag = read_u16(&decompressed[5], &mut flag_off, "flag")
+        let flag = bounded_read::read_u16_le(&decompressed[5], &mut flag_off, "flag stream")
             .with_context(|| format!("record {rec_i}"))?;
 
         // PNEXT/RNEXT (v10): derivable reads carry next_pos/next_ref_id in the
@@ -600,11 +559,16 @@ fn decompress_chunk<W: Write>(
             validate_alignment_fields(rec_i, ref_id, -1, pos, n_ref)?;
             (0, 0) // placeholder; resolved from the mate in Phase 4
         } else {
-            let delta_next_ref = read_i32(&decompressed[6], &mut next_ref_id_off, "next_ref_id")
-                .with_context(|| format!("record {rec_i}"))?;
+            let delta_next_ref = bounded_read::read_i32_le(
+                &decompressed[6],
+                &mut next_ref_id_off,
+                "next_ref_id stream",
+            )
+            .with_context(|| format!("record {rec_i}"))?;
             let next_ref_id = ref_id.wrapping_add(delta_next_ref);
-            let delta_next_pos = read_i32(&decompressed[7], &mut next_pos_off, "next_pos")
-                .with_context(|| format!("record {rec_i}"))?;
+            let delta_next_pos =
+                bounded_read::read_i32_le(&decompressed[7], &mut next_pos_off, "next_pos stream")
+                    .with_context(|| format!("record {rec_i}"))?;
             let next_pos = pos.wrapping_add(delta_next_pos);
             validate_alignment_fields(rec_i, ref_id, next_ref_id, pos, n_ref)?;
             (next_ref_id, next_pos)
@@ -619,7 +583,7 @@ fn decompress_chunk<W: Write>(
             0
         } else {
             streams::zigzag_decode(
-                read_u32(&decompressed[8], &mut tlen_off, "tlen")
+                bounded_read::read_u32_le(&decompressed[8], &mut tlen_off, "tlen stream")
                     .with_context(|| format!("record {rec_i}"))?,
             )
         };
@@ -767,7 +731,8 @@ fn decompress_chunk<W: Write>(
     let fqz_quality: Option<Vec<Vec<u8>>> = match quality_compressed {
         Some(qc) => {
             let strands: Vec<bool> = records.iter().map(|r| r.flag & 0x10 != 0).collect();
-            Some(decompress_quality_fqz_multiblock(qc, &strands)?)
+            let l_seqs: Vec<usize> = records.iter().map(|r| r.l_seq).collect();
+            Some(decompress_quality_fqz_multiblock(qc, &strands, &l_seqs)?)
         }
         None => None,
     };
@@ -902,10 +867,16 @@ fn decompress_chunk<W: Write>(
         data_buf.clear();
         data_buf.reserve(record_len);
 
-        // BAM format limits: QNAME ≤ 254 bytes, n_cigar_op fits in u16, l_seq fits in i32
-        if read_name.len() > 254 {
+        // BAM format limits: n_cigar_op fits in u16, l_seq fits in i32, and
+        // `l_read_name` is a u8 that COUNTS THE NUL TERMINATOR. `read_name` here still
+        // carries that NUL (it is written straight into `l_read_name` below), so the
+        // SAM maximum 254-character QNAME is 255 bytes at this point. Gating at 254
+        // rejected the longest legal name -- it compressed fine and then failed to
+        // decode. 255 is the real bound, and it is also exactly what keeps the
+        // `as u8` below from wrapping.
+        if read_name.len() > 255 {
             anyhow::bail!(
-                "record {rec_idx}: read name too long ({} bytes, BAM max 254)",
+                "record {rec_idx}: read name too long ({} bytes including the NUL, BAM max 255)",
                 read_name.len()
             );
         }
@@ -1011,7 +982,7 @@ const DECODE_WINDOW_FALLBACK: usize = 4;
 /// keeping estimated peak RSS under ~70% of available RAM; the chunk size is
 /// estimated from the archive's record/chunk totals. The window only caps
 /// concurrency, so over-provisioning is harmless and it never affects output.
-fn resolve_decompress_window(num_records: u64, num_chunks: u32) -> usize {
+pub(crate) fn resolve_decompress_window(num_records: u64, num_chunks: u32) -> usize {
     if num_chunks <= 1 {
         return 1;
     }
@@ -1044,16 +1015,18 @@ fn resolve_decompress_window(num_records: u64, num_chunks: u32) -> usize {
 /// fidelity check, which errors on mismatch). The returned bytes are written to
 /// the real BGZF output in chunk order by the caller. Each chunk is fully
 /// self-contained (within-chunk mate derivation), so chunks decode independently.
-fn decode_chunk_to_bytes(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_chunk_to_bytes(
     compressed_streams: &[Vec<u8>],
     chunk_flags: u8,
     num_records: usize,
     content_crc32: u32,
     n_ref: i32,
+    raw_stream_sizes: &[u64; NUM_STREAMS],
 ) -> Result<Vec<u8>> {
     let uses_fqz_quality = (chunk_flags & CHUNK_FLAG_FQZ_QUALITY) != 0;
     let decompressed = timed(&T_BSC, || {
-        decompress_streams(compressed_streams, uses_fqz_quality, num_records)
+        decompress_streams(compressed_streams, uses_fqz_quality, raw_stream_sizes)
     })?;
     let consensus = ChunkConsensus::deserialize(&decompressed[0])?;
 
@@ -1078,16 +1051,16 @@ fn decode_chunk_to_bytes(
 }
 
 /// On-disk size of a `ChunkHeader`: num_records(4) + chunk_flags(1) + crc32(4) +
-/// content_crc32(4) + stream_sizes[NUM_STREAMS]·4. A positive lower bound on a
+/// content_crc32(4) + stream_sizes[NUM_STREAMS]·4 + raw_stream_sizes[NUM_STREAMS]·8. A positive lower bound on a
 /// chunk's disk footprint, used to cap the layout-scan reservation.
-const CHUNK_HEADER_BYTES: u64 = 13 + (NUM_STREAMS as u64) * 4;
+const CHUNK_HEADER_BYTES: u64 = 13 + (NUM_STREAMS as u64) * 4 + (NUM_STREAMS as u64) * 8;
 
 /// Parse the archive header + SAM/BAM header block from a reader positioned at the
 /// start of the archive. Returns the header, the raw BAM header text, the reference
 /// dictionary bytes, and the reference count, leaving the reader at the first chunk
 /// header. Shared by `decompress` and `decode_chunk_range` (every NUMA worker
 /// reconstructs the BAM header from the archive header).
-fn read_header_block<R: Read>(reader: &mut R) -> Result<(ArchiveHeader, Vec<u8>, Vec<u8>, i32)> {
+pub(super) fn read_header_block<R: Read>(reader: &mut R) -> Result<(ArchiveHeader, Vec<u8>, Vec<u8>, i32)> {
     let header = ArchiveHeader::read_from(reader)?;
     let header_payload = decompress_sam_header(&header.sam_header_compressed)?;
     if header_payload.len() < 4 {
@@ -1145,9 +1118,10 @@ fn run_decode_pipeline<W: Write>(
         let compressed_streams = read_chunk_streams(reader, &chunk_header)?;
         let flags = chunk_header.chunk_flags;
         let crc = chunk_header.content_crc32;
+        let raw_sizes = chunk_header.raw_stream_sizes;
         dispatch_idx += 1;
         let handle = std::thread::spawn(move || {
-            decode_chunk_to_bytes(&compressed_streams, flags, num_records, crc, n_ref)
+            decode_chunk_to_bytes(&compressed_streams, flags, num_records, crc, n_ref, &raw_sizes)
         });
         pending.push_back((num_records, handle));
         Ok(true)
@@ -1460,32 +1434,17 @@ struct RecordInfo {
     qual_start: usize,
 }
 
-/// Upper bound on a single record's contribution to one decompressed stream.
-/// Generous (covers seq+quality for reads up to ~64 kb and large aux blobs).
-const MAX_DECOMPRESSED_BYTES_PER_RECORD: usize = 64 * 1024;
-/// Absolute per-stream ceiling, so a header claiming billions of records can't
-/// turn the per-record budget into an unbounded allocation request.
-const MAX_DECOMPRESSED_BYTES_PER_STREAM: usize = 8 * 1024 * 1024 * 1024; // 8 GiB
-/// Floor so tiny-record chunks with a sizeable header/aux stream still decode.
-const MIN_STREAM_DECOMPRESS_CAP: usize = 64 * 1024 * 1024; // 64 MiB
-/// Absolute cap on a decompressed SAM header (decoded with no record context).
-const MAX_SAM_HEADER_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
-
-/// Per-stream cumulative-output cap for untrusted input. `bsc::decompress_parallel`
-/// is unbounded in cumulative output, so an archive can stack many high-expansion
-/// BSC blocks and exhaust memory before record-count validation runs. Genomic
-/// streams legitimately expand by large ratios (constant quality → ~1000×), so a
-/// ratio bound would reject valid data; bound by records × a generous per-record
-/// budget, clamped by an absolute ceiling. This is a memory guard, not a
-/// correctness check — the per-chunk content CRC proves fidelity.
-/// `decompress_parallel_max` allocates the actual output and bails on exceed, so a
-/// loose cap costs nothing on legitimate data.
-fn stream_decompress_cap(num_records: usize) -> usize {
-    // clamp(floor, ceil): MIN_STREAM_DECOMPRESS_CAP <= MAX_DECOMPRESSED_BYTES_PER_STREAM
-    // by construction, so this never panics.
-    num_records
-        .saturating_mul(MAX_DECOMPRESSED_BYTES_PER_RECORD)
-        .clamp(MIN_STREAM_DECOMPRESS_CAP, MAX_DECOMPRESSED_BYTES_PER_STREAM)
+/// Per-stream decompression bound, taken from the chunk header's recorded RAW size.
+///
+/// This replaced a heuristic (`num_records * 64 KiB`, floored at 64 MiB) that had no
+/// encode-side twin: 150 kb ONT/HiFi reads blow through `64 KiB per record` at once, so
+/// the encoder wrote archives the decoder was obliged to refuse. The recorded size is
+/// both correct for long reads AND a tighter bomb guard, since it no longer has to leave
+/// headroom for a guess. It is still clamped by [`MAX_RAW_STREAM_BYTES`] so a crafted
+/// header cannot ask for an unbounded allocation -- and because the encoder refuses to
+/// write past that same constant, a legitimate archive never trips the clamp.
+fn stream_cap_from_header(raw_size: u64) -> usize {
+    raw_size.min(MAX_RAW_STREAM_BYTES) as usize
 }
 
 /// Decompress a single BSC-compressed stream, bailing if the decompressed output
@@ -1511,25 +1470,26 @@ pub(super) fn decompress_sam_header(data: &[u8]) -> Result<Vec<u8>> {
 pub(super) fn decompress_streams(
     compressed: &[Vec<u8>],
     use_fqz_quality: bool,
-    num_records: usize,
+    raw_stream_sizes: &[u64; NUM_STREAMS],
 ) -> Result<Vec<Vec<u8>>> {
-    let cap = stream_decompress_cap(num_records);
+    // Each stream is bounded by ITS OWN recorded raw size, not one shared guess.
+    let cap_of = |i: usize| stream_cap_from_header(raw_stream_sizes[i]);
     let ((group_a, group_b), (group_c, group_d)) = rayon::join(
         || {
             rayon::join(
                 || -> Result<Vec<Vec<u8>>> {
                     // consensus (index 0) + alignment (1-5)
                     let mut results = Vec::with_capacity(6);
-                    for data in &compressed[0..6] {
-                        results.push(decompress_one(data, cap)?);
+                    for (k, data) in compressed[0..6].iter().enumerate() {
+                        results.push(decompress_one(data, cap_of(k))?);
                     }
                     Ok(results)
                 },
                 || -> Result<Vec<Vec<u8>>> {
                     // alignment streams 6-8
                     let mut results = Vec::with_capacity(3);
-                    for data in &compressed[6..9] {
-                        results.push(decompress_one(data, cap)?);
+                    for (k, data) in compressed[6..9].iter().enumerate() {
+                        results.push(decompress_one(data, cap_of(6 + k))?);
                     }
                     Ok(results)
                 },
@@ -1540,8 +1500,8 @@ pub(super) fn decompress_streams(
                 || -> Result<Vec<Vec<u8>>> {
                     // read data streams 9-12
                     let mut results = Vec::with_capacity(4);
-                    for data in &compressed[9..13] {
-                        results.push(decompress_one(data, cap)?);
+                    for (k, data) in compressed[9..13].iter().enumerate() {
+                        results.push(decompress_one(data, cap_of(9 + k))?);
                     }
                     Ok(results)
                 },
@@ -1549,11 +1509,11 @@ pub(super) fn decompress_streams(
                     if use_fqz_quality {
                         // fqz: pass through raw, decompress aux
                         let qual_passthrough = Vec::new();
-                        let aux = decompress_one(&compressed[14], cap)?;
+                        let aux = decompress_one(&compressed[14], cap_of(14))?;
                         Ok(vec![qual_passthrough, aux])
                     } else {
-                        let qual = decompress_one(&compressed[13], cap)?;
-                        let aux = decompress_one(&compressed[14], cap)?;
+                        let qual = decompress_one(&compressed[13], cap_of(13))?;
+                        let aux = decompress_one(&compressed[14], cap_of(14))?;
                         Ok(vec![qual, aux])
                     }
                 },
@@ -1565,8 +1525,8 @@ pub(super) fn decompress_streams(
     // tlen_derivable (20), next_derivable (21), NM (22-24).
     let md_streams = || -> Result<Vec<Vec<u8>>> {
         let mut results = Vec::with_capacity(10);
-        for data in &compressed[15..25] {
-            results.push(decompress_one(data, cap)?);
+        for (k, data) in compressed[15..25].iter().enumerate() {
+            results.push(decompress_one(data, cap_of(15 + k))?);
         }
         Ok(results)
     }();
@@ -1611,6 +1571,94 @@ mod alignment_field_tests {
         assert!(validate_alignment_fields(0, -2, 0, 0, 3).is_err());
     }
 
+    /// BAM CIGAR op code for `M` (alignment match), the only op these tests need.
+    const CIG_M: u8 = 0;
+
+    /// Pack `(op, len)` pairs — the crate's CIGAR order, as `parse_cigar_ops` yields
+    /// them — into BAM's `(len << 4) | op` little-endian words, the shape `regen_aux`
+    /// receives a CIGAR in.
+    fn packed_cigar(ops: &[(u8, u32)]) -> Vec<u8> {
+        ops.iter()
+            .flat_map(|&(op, len)| ((len << 4) | op as u32).to_le_bytes())
+            .collect()
+    }
+
+    /// Drive `regen_aux` with only MD derivation enabled — the one path that sizes
+    /// an allocation from the CIGAR's reference span.
+    fn regen_aux_md_only(
+        md_index_stream: &[u8],
+        pos: i32,
+        cigar_bytes: &[u8],
+        ascii_seq: &[u8],
+        consensus: &ChunkConsensus,
+    ) -> Result<Option<Vec<u8>>> {
+        let (mut md_off, mut mc_off, mut nm_off, mut nm_ty_off) = (0usize, 0usize, 0usize, 0usize);
+        let exceptions: BTreeMap<(i32, i32), u8> = BTreeMap::new();
+        regen_aux(
+            &[], // stored_aux: no other tags
+            true,
+            md_index_stream,
+            &mut md_off,
+            false,
+            &[],
+            &mut mc_off,
+            false,
+            &[],
+            &mut nm_off,
+            &[],
+            &mut nm_ty_off,
+            None,
+            0, // ref_id
+            pos,
+            cigar_bytes,
+            ascii_seq,
+            consensus,
+            &exceptions,
+        )
+    }
+
+    /// The decode-side reference-span cap must reject a crafted CIGAR *before* it
+    /// reaches `Vec::with_capacity(span)`.
+    ///
+    /// `md_codec::ref_span` sums ref-consuming CIGAR op lengths with no bound of its
+    /// own — op length is a 28-bit field and a record may carry 65535 ops — so an
+    /// over-cap span is a multi-GB allocation on a chunk worker thread, whose `join`
+    /// recovers unwinding panics but NOT an allocation abort. The failure mode is a
+    /// dead process, not an error, so the guard must be the thing that fires.
+    ///
+    /// The over-cap half asserts the specific message: without that, deleting the
+    /// guard still leaves this test green (the huge span is allocated, then decode
+    /// fails a few lines later for an unrelated reason).
+    #[test]
+    fn regen_aux_rejects_reference_span_over_the_cap() {
+        let consensus = ChunkConsensus::build(&[], None).expect("empty chunk consensus");
+        let mut md_index = Vec::new();
+        streams::write_varint(&mut md_index, 0); // MD is aux item 0
+
+        // Control: an ordinary span is regenerated, so the guard is not simply
+        // rejecting everything. No consensus segment covers pos 0, so every
+        // recovered reference base is 'N'; an all-'N' SEQ therefore makes MD "4".
+        let ok = regen_aux_md_only(&md_index, 0, &packed_cigar(&[(CIG_M, 4)]), b"NNNN", &consensus)
+            .expect("an ordinary reference span must decode")
+            .expect("MD was derived, so aux is rebuilt");
+        assert_eq!(ok, b"MDZ4\0", "MD:Z:4 re-inserted as the only aux item");
+
+        // Over the cap: refused as a corrupt archive.
+        let span = MAX_REF_SPAN + 1;
+        let err = regen_aux_md_only(
+            &md_index,
+            0,
+            &packed_cigar(&[(CIG_M, span as u32)]),
+            b"",
+            &consensus,
+        )
+        .expect_err("a reference span over the cap must be rejected");
+        assert!(
+            err.to_string().contains("implausible reference span"),
+            "expected the span guard to fire, got: {err}"
+        );
+    }
+
     #[test]
     fn fqz_multiblock_rejects_overlong_record_count() {
         // A block header claiming far more records than the chunk has must be
@@ -1632,7 +1680,7 @@ mod alignment_field_tests {
         blob.extend_from_slice(&crc.to_le_bytes());
         blob.extend_from_slice(fqz_blob);
         let strands = vec![false; 2]; // only 2 real records in the chunk
-        let err = decompress_quality_fqz_multiblock(&blob, &strands)
+        let err = decompress_quality_fqz_multiblock(&blob, &strands, &[100, 100])
             .expect_err("overlong record_count must be rejected");
         // The explicit bound must fire BEFORE fqzcomp::decompress allocates
         // vec![0; record_count]; assert its message so we don't false-green on a
@@ -1660,52 +1708,73 @@ mod alignment_field_tests {
         blob
     }
 
+    /// A long read (PacBio / ONT in BAM) must survive the fqz quality round-trip.
+    ///
+    /// The decode bound used to be a heuristic inside `fqzcomp::decompress`
+    /// (`record_count x 64 KiB`) with no matching limit on the encoder, so any block
+    /// whose mean quality length exceeded 64 KiB was written fine and then refused on
+    /// decode. bz knows each record's `l_seq`, and BAM guarantees QUAL is exactly
+    /// `l_seq` bytes, so the bound must come from there.
     #[test]
-    fn validate_fqz_framing_accepts_intact_and_rejects_payload_corruption() {
-        // The verify-time framing check must accept a well-formed blob and reject a
-        // payload byte flip even though it never runs the fqz entropy decode — this
-        // is the gap that previously let `verify` approve a corrupt fqz archive.
-        let payload = b"some-fqz-bytes-stand-in";
-        let blob = fqz_blob_one_block(3, payload);
-        assert!(validate_fqz_multiblock_framing(&blob, 3).is_ok());
+    fn long_read_quality_round_trips_through_fqz_multiblock() {
+        let l_seq = 70_000usize;
+        // Raw Phred (not ASCII): this is what the encoder stores.
+        let raw = vec![30u8; l_seq];
+        let refs: Vec<&[u8]> = vec![&raw];
+        let payload = fqzcomp::compress(&refs, 0).expect("encode ok");
+        let blob = fqz_blob_one_block(1, &payload);
 
-        // Flip a byte inside the payload (last byte) without updating the CRC.
-        let mut corrupt = blob.clone();
-        *corrupt.last_mut().unwrap() ^= 0xFF;
-        let err = validate_fqz_multiblock_framing(&corrupt, 3)
-            .expect_err("payload corruption must fail the per-block CRC");
+        let out = decompress_quality_fqz_multiblock(&blob, &[false], &[l_seq])
+            .expect("a 70 kb read must decode");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), l_seq, "decoded quality length");
         assert!(
-            err.to_string().contains("CRC mismatch"),
-            "expected CRC error, got: {err}"
+            out[0].iter().all(|&b| b == 30 + 33),
+            "decoded quality bytes must be the ASCII Phred+33 of the input"
+        );
+    }
+
+    /// The bound must still REJECT a blob claiming more output than the records'
+    /// `l_seq` values allow, otherwise the fix is just "delete the guard".
+    #[test]
+    fn fqz_multiblock_rejects_output_larger_than_l_seq_allows() {
+        let raw = vec![30u8; 4_000];
+        let refs: Vec<&[u8]> = vec![&raw];
+        let payload = fqzcomp::compress(&refs, 0).expect("encode ok");
+        let blob = fqz_blob_one_block(1, &payload);
+
+        // The record's declared l_seq is 10 bytes, far below the 4000 the blob holds.
+        let err = decompress_quality_fqz_multiblock(&blob, &[false], &[10])
+            .expect_err("output larger than l_seq must be rejected");
+        assert!(
+            err.to_string().contains("exceeds"),
+            "expected a size-bound rejection, got: {err}"
         );
     }
 
     #[test]
-    fn validate_fqz_framing_rejects_record_count_mismatch() {
-        // Per-block record_counts must sum to the chunk's record count exactly.
-        let blob = fqz_blob_one_block(3, b"abc");
-        let err = validate_fqz_multiblock_framing(&blob, 4)
-            .expect_err("record-count total mismatch must fail");
-        assert!(
-            err.to_string().contains("expected 4"),
-            "expected total-count error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn stream_decompress_cap_is_bounded_and_record_scaled() {
-        // Floor for tiny chunks.
-        assert_eq!(stream_decompress_cap(0), MIN_STREAM_DECOMPRESS_CAP);
-        // Scales with the record count above the floor.
+    fn stream_cap_is_the_recorded_raw_size_clamped_by_the_shared_ceiling() {
+        // The bound is the stream's OWN recorded size, not a per-record guess. This is
+        // what makes 150 kb ONT/HiFi reads decodable: the old `num_records * 64 KiB`
+        // heuristic capped 1000 such reads at 64 MiB while the real stream was larger,
+        // and the encoder never knew.
+        assert_eq!(stream_cap_from_header(0), 0);
+        assert_eq!(stream_cap_from_header(12_345), 12_345);
         assert_eq!(
-            stream_decompress_cap(100_000),
-            100_000 * MAX_DECOMPRESSED_BYTES_PER_RECORD
+            stream_cap_from_header(150_000 * 1000),
+            150_000 * 1000,
+            "a long-read stream is bounded by its real size, not a per-record budget"
         );
-        // Clamped by the absolute ceiling for an absurd (untrusted) record count,
-        // so a bomb can't translate a huge declared count into an unbounded alloc.
+        // A crafted header cannot turn the recorded size into an unbounded allocation.
         assert_eq!(
-            stream_decompress_cap(usize::MAX),
-            MAX_DECOMPRESSED_BYTES_PER_STREAM
+            stream_cap_from_header(u64::MAX),
+            MAX_RAW_STREAM_BYTES as usize
+        );
+        // The clamp is unreachable for a legitimate archive: the ENCODER refuses to
+        // write a stream larger than the same constant, so encode and decode agree.
+        assert_eq!(
+            stream_cap_from_header(MAX_RAW_STREAM_BYTES),
+            MAX_RAW_STREAM_BYTES as usize
         );
     }
 
@@ -1719,5 +1788,21 @@ mod alignment_field_tests {
         // must be rejected before the speculative with_capacity(num_records) alloc.
         assert!(check_record_count(101, 100).is_err());
         assert!(check_record_count(u32::MAX as usize, 10).is_err());
+    }
+
+    #[test]
+    fn alloc_record_infos_rejects_absurd_count() {
+        // Even a count that passes check_record_count can, at ~144 bytes/record,
+        // exceed memory. The allocation must fail cleanly, not abort the process.
+        // usize::MAX/2 * size_of::<RecordInfo>() overflows any machine's memory, so
+        // try_reserve fails deterministically on every host.
+        assert!(alloc_record_infos(usize::MAX / 2).is_err());
+    }
+
+    #[test]
+    fn alloc_record_infos_small_count_ok() {
+        let v = alloc_record_infos(8).unwrap();
+        assert!(v.is_empty());
+        assert!(v.capacity() >= 8);
     }
 }

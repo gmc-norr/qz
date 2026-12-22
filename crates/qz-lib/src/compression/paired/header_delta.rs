@@ -44,10 +44,16 @@ pub fn encode(r1_ids: &[&[u8]], r2_ids: &[&[u8]]) -> (Vec<u8>, Vec<usize>) {
     (ops, offsets)
 }
 
-/// Adapter: read a LEB128 varint from `data` at position `*o`, advancing `*o`.
-/// Returns Err (never panics) if the data is truncated.
-fn read_varint_here(data: &[u8], o: &mut usize) -> Result<u64> {
-    read_varint(data, o).ok_or_else(|| anyhow!("varint truncated at offset {}", *o))
+/// Read a LEB128 varint from `data` at `*o`, advancing `*o`, and separate the two
+/// ways it can fail. `Ok(None)` means the scan ran off the END of the buffer — a
+/// streaming caller can append more of the stream and retry. `Err` means the bytes
+/// present are malformed (over-wide for a u64), which more bytes cannot cure.
+fn read_varint_streaming(data: &[u8], o: &mut usize) -> Result<Option<u64>> {
+    match read_varint(data, o) {
+        Some(v) => Ok(Some(v)),
+        None if *o >= data.len() => Ok(None),
+        None => Err(anyhow!("malformed varint at offset {}", *o)),
+    }
 }
 
 /// Decode `n` R2 ids from the RAW op stream and the R1 ids. Validates offsets,
@@ -69,50 +75,94 @@ pub fn decode(ops: &[u8], r1_ids: &[Vec<u8>], n: usize) -> Result<Vec<Vec<u8>>> 
     Ok(out)
 }
 
+/// Outcome of applying one op to a possibly-incomplete PREFIX of the op stream.
+pub(crate) enum OpOutcome {
+    Applied(Vec<u8>),
+    /// The op at the cursor is not fully present in `ops` yet. `*o` is restored to
+    /// where it started, so the caller may append more of the stream and retry the
+    /// same op unchanged.
+    NeedMoreBytes,
+}
+
 /// Apply ONE R2 header-delta op against `r1`, advancing the op cursor `*o`, and
-/// return the reconstructed R2 id.
+/// return the reconstructed R2 id — tolerating an op stream that is still arriving.
 ///
 /// Opcodes: `0` = copy `r1`; `1` = substitute (varint offset, 1 byte); `2` =
 /// literal (varint len, `len` bytes). Each op is self-delimiting and depends only
 /// on `r1` plus the bytes it consumes — so the op stream can be applied **record by
 /// record while streaming**, against the lockstep R1 id, without materialising a
-/// whole chunk. This is the streaming entry point used by the unified paired decode
-/// writer; `decode` is the batch wrapper (whole-chunk r1_ids in memory).
-pub(crate) fn apply_one_op(ops: &[u8], o: &mut usize, r1: &[u8]) -> Result<Vec<u8>> {
-    let opcode = *ops.get(*o).ok_or_else(|| anyhow!("ops truncated"))?;
+/// whole chunk.
+///
+/// Every "not enough bytes" path returns [`OpOutcome::NeedMoreBytes`] rather than an
+/// error, and leaves `*o` untouched. That is what lets a decoder hold only ONE
+/// decompressed block at a time instead of the whole stream: an op that straddles a
+/// block boundary is simply retried once the next block lands. Malformed content
+/// (unknown opcode, out-of-range substitute offset, over-wide varint) is still a
+/// hard error, because more bytes cannot fix it.
+pub(crate) fn try_apply_one_op(ops: &[u8], o: &mut usize, r1: &[u8]) -> Result<OpOutcome> {
+    let start = *o;
+    macro_rules! need_more {
+        () => {{
+            *o = start;
+            return Ok(OpOutcome::NeedMoreBytes);
+        }};
+    }
+    macro_rules! varint {
+        () => {
+            match read_varint_streaming(ops, o) {
+                Ok(Some(v)) => v,
+                Ok(None) => need_more!(),
+                Err(e) => {
+                    *o = start;
+                    return Err(e);
+                }
+            }
+        };
+    }
+    let Some(&opcode) = ops.get(*o) else {
+        need_more!()
+    };
     *o += 1;
-    match opcode {
-        0 => Ok(r1.to_vec()),
+    let rec = match opcode {
+        0 => r1.to_vec(),
         1 => {
-            let off = read_varint_here(ops, o)? as usize;
-            let byte = *ops
-                .get(*o)
-                .ok_or_else(|| anyhow!("substitute byte truncated"))?;
+            let off = varint!() as usize;
+            let Some(&byte) = ops.get(*o) else {
+                need_more!()
+            };
             *o += 1;
             if off >= r1.len() {
-                bail!(
-                    "substitute offset {off} out of range (r1 len {})",
-                    r1.len()
-                );
+                bail!("substitute offset {off} out of range (r1 len {})", r1.len());
             }
             let mut rec = r1.to_vec();
             rec[off] = byte;
-            Ok(rec)
+            rec
         }
         2 => {
-            let len = read_varint_here(ops, o)? as usize;
-            // `*o + len` can overflow usize (len is varint-derived, up to
-            // u64::MAX as usize) → debug panic before `.get`. Use checked add.
+            let len = varint!() as usize;
+            // `*o + len` can overflow usize (len is varint-derived) → debug panic
+            // before `.get`. Use checked add.
             let end = o
                 .checked_add(len)
                 .ok_or_else(|| anyhow!("literal len {len} overflow"))?;
-            let bytes = ops
-                .get(*o..end)
-                .ok_or_else(|| anyhow!("literal len {len} exceeds remaining"))?;
+            let Some(bytes) = ops.get(*o..end) else {
+                need_more!()
+            };
+            let bytes = bytes.to_vec();
             *o = end;
-            Ok(bytes.to_vec())
+            bytes
         }
         x => bail!("unknown opcode {x}"),
+    };
+    Ok(OpOutcome::Applied(rec))
+}
+
+/// [`try_apply_one_op`] for a COMPLETE op stream: a short stream is an error, not a
+/// request for more bytes.
+pub(crate) fn apply_one_op(ops: &[u8], o: &mut usize, r1: &[u8]) -> Result<Vec<u8>> {
+    match try_apply_one_op(ops, o, r1)? {
+        OpOutcome::Applied(rec) => Ok(rec),
+        OpOutcome::NeedMoreBytes => bail!("ops truncated at offset {}", *o),
     }
 }
 

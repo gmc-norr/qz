@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # The debug test suite is slow on a 2-core hosted runner (it is minutes on a
+    # 72-core box). Generous, so a red run means "broken", never "ran out of time".
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the compiler; `rustup show` is what makes rustup
+      # actually install it before anything else runs.
+      - name: Install the pinned toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      # All C/C++ dependencies (libbsc, htscodecs, strobealign) are VENDORED in-tree,
+      # so there is nothing to clone. They do need a C/C++ compiler and OpenMP, both
+      # of which ubuntu-latest already has via gcc -- this step only proves it, so a
+      # future runner image change fails here with an obvious message rather than
+      # deep inside build.rs.
+      - name: Check native build prerequisites
+        run: |
+          cc --version
+          c++ --version
+          cc -print-file-name=libgomp.so
+
+      - name: Build
+        run: cargo build --workspace --all-targets
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # DEBUG, deliberately, not --release: several NUMA and direct-write tests drive
+      # `#[cfg(debug_assertions)]` test hooks and are `ignore`d in release. A release
+      # run would report green while silently skipping them.
+      - name: Test
+        run: cargo test --workspace
+
+      # `test-probes` is a default-off Cargo feature (declared only in qz-lib) that
+      # gates the two tests measuring the headline claim -- "one archive-type read
+      # per operation" -- with a counter instead of asserting it in prose
+      # (crates/qz-lib/tests/archive_kind.rs). The plain `cargo test --workspace`
+      # step above never builds it, so it's separate on purpose, not folded into
+      # that step's flags.
+      #
+      # Also filtered by name rather than running
+      # `--features qz-lib/test-probes --test archive_kind` for the whole file:
+      # the counter is a shared static with no locking, and libtest's default
+      # in-process multi-threaded harness would run the probes alongside their
+      # 11 siblings, which also call the classifier and bump the same counter --
+      # verified locally, that races and fails the probe about 4 times out of 5.
+      # The `reads_the_archive_type_exactly_once` substring matches exactly the
+      # two probes (2 run, 11 filtered out) and nothing else, and
+      # `--test-threads=1` keeps the two of them from racing EACH OTHER: both
+      # reset the same counter, so they must not overlap. The assertion below
+      # deliberately pins "2 passed; 0 failed" and NOT the "filtered out" count,
+      # which is a fact about how many unrelated tests happen to share the file.
+      #
+      # A name filter matching ZERO tests is not an error to `cargo test` --
+      # libtest prints "running 0 tests" / "test result: ok. 0 passed" and exits
+      # 0, so renaming (or typo-ing) either probe would silently turn this step
+      # into a no-op gate with a green checkmark. Assert the exact "2 passed"
+      # result line instead of trusting the exit code alone: `set -eo pipefail`
+      # makes a genuine test FAILURE still fail the step (pipefail carries
+      # `cargo test`'s exit code through `tee`, and `-e` stops the script on
+      # that or on `grep` finding no matching line), while the `grep -q` on the
+      # captured output is what catches the 0-tests false pass the exit code
+      # alone would miss.
+      - name: Test (archive-kind read-count probes)
+        run: |
+          set -eo pipefail
+          cargo test -p qz-lib --features test-probes --test archive_kind \
+            reads_the_archive_type_exactly_once -- --test-threads=1 2>&1 | tee probe_output.log
+          grep -qE '^test result: ok\. 2 passed; 0 failed;' probe_output.log
+
+      # NOT a gate yet. The tree is not rustfmt-clean (~1000 diffs across ~94 files)
+      # and formatting it in one pass would collide with every in-flight worktree.
+      # Informational until someone lands that format as its own commit; flip
+      # continue-on-error off in the same change.
+      - name: Format (informational)
+        run: cargo fmt --all --check
+        continue-on-error: true
+
+  # Regression gate for one property: a malformed or corrupt qz/bz archive must
+  # produce an Err from the public decode entry points -- never panic, never abort,
+  # never size an allocation from an untrusted length field (see fuzz/README.md).
+  # This is a fixed-time SMOKE run per target, not a fuzzing campaign: it re-checks
+  # ground already covered (fuzz/README.md's validated coverage/growth numbers),
+  # it does not go looking for new ground.
+  #
+  # Non-blocking (continue-on-error at the job level) because CI cannot run at all
+  # yet on this branch -- private notes are still in git history and nothing has
+  # been pushed. This job exists to have the lane ready the moment that is fixed,
+  # not to gate anything today.
+  #
+  # No ASAN_OPTIONS / -detect_leaks flag anywhere below: fuzz/src/lib.rs exports
+  # __lsan_default_options itself, which LeakSanitizer calls at startup, so every
+  # target is leak-detection-off by construction. That suppresses one known,
+  # bounded, non-fuzz-target leak (a mem::forget'd temp-file guard PathBuf in
+  # decompress_impl.rs:283) that would otherwise fire on every valid archive and
+  # abort the run before it starts -- it is unrelated to the property under test.
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # Cold build: the fuzz crate compiles qz-lib + bz-lib + all vendored C in
+    # third_party/ and crates/strobealign from scratch under AddressSanitizer, on
+    # a 2-core hosted runner. Generous on purpose -- a red run here should mean
+    # "found something" or "broken", never "ran out of time".
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [qz_decompress, qz_verify, bz_decompress, bz_verify]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the compiler; `rustup show` is what makes rustup
+      # actually install it before anything else runs.
+      - name: Install the pinned toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+
+      # All C/C++ dependencies (libbsc, htscodecs, strobealign) are VENDORED in-tree,
+      # so there is nothing to clone. They do need a C/C++ compiler and OpenMP, both
+      # of which ubuntu-latest already has via gcc -- this step only proves it, so a
+      # future runner image change fails here with an obvious message rather than
+      # deep inside build.rs.
+      - name: Check native build prerequisites
+        run: |
+          cc --version
+          c++ --version
+          cc -print-file-name=libgomp.so
+
+      # Version pinned to what fuzz/README.md documents; bump both together.
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked --version 0.13.2
+
+      - name: Seed the corpus
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          cp fuzz/seeds/${{ matrix.target }}/* fuzz/corpus/${{ matrix.target }}/
+
+      # Fixed small budget per target: a regression check against the coverage this
+      # crate already reaches (see fuzz/README.md), not a search for new coverage.
+      - name: Fuzz ${{ matrix.target }} (smoke)
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=30 -timeout=60
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore

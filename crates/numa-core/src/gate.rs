@@ -12,6 +12,56 @@ pub struct WorkerRange {
     pub threads: usize,
 }
 
+/// Verify a shard partition really covers the whole archive before any worker runs.
+///
+/// Each worker validates only its OWN chunk range against the chunk table — and that
+/// table is derived from the very chunk headers it is validating, so it is a
+/// self-consistency check, not an oracle. The in-process decode ends with
+/// `total_written != num_records => bail`; the sharded path had no equivalent, so a
+/// partition that dropped or duplicated a range wrote a short or doubled output and
+/// exited 0.
+///
+/// This is the parent-side oracle: the ranges must tile `[0, per_chunk_reads.len())`
+/// exactly once in order, and the records they account for must equal the archive
+/// header's `num_records` — two independently-recorded numbers that a corrupt or
+/// mis-partitioned archive makes disagree.
+pub fn ensure_ranges_cover_archive(
+    ranges: &[WorkerRange],
+    per_chunk_reads: &[u64],
+    num_records: u64,
+) -> anyhow::Result<()> {
+    let n = per_chunk_reads.len() as u32;
+    let mut next = 0u32;
+    for (i, r) in ranges.iter().enumerate() {
+        if r.chunk_start != next {
+            anyhow::bail!(
+                "NUMA shard plan does not tile the archive: worker {i} starts at chunk                  {} but chunk {next} is where the previous worker ended (archive has {n} chunks)",
+                r.chunk_start
+            );
+        }
+        if r.chunk_end < r.chunk_start || r.chunk_end > n {
+            anyhow::bail!(
+                "NUMA shard plan has an out-of-range worker {i}: chunks [{}, {}) against {n} chunks",
+                r.chunk_start,
+                r.chunk_end
+            );
+        }
+        next = r.chunk_end;
+    }
+    if next != n {
+        anyhow::bail!(
+            "NUMA shard plan covers only {next} of {n} chunks — the tail would be silently missing"
+        );
+    }
+    let planned: u64 = per_chunk_reads.iter().sum();
+    if planned != num_records {
+        anyhow::bail!(
+            "archive is corrupted: header says {num_records} records but the chunk table              accounts for {planned}"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub enum Plan {
     InProcess,
@@ -481,6 +531,40 @@ mod tests {
         let usable = topo2().nodes;
         let r = partition_balanced(&[1, 1, 1, 1000, 1, 1], 3, &usable, 36);
         assert_valid_partition(&r, 3, 6);
+    }
+
+    fn wr(a: u32, b: u32) -> WorkerRange {
+        WorkerRange { node: 0, chunk_start: a, chunk_end: b, threads: 1 }
+    }
+
+    #[test]
+    fn coverage_check_accepts_an_exact_tiling_and_a_matching_record_count() {
+        assert!(ensure_ranges_cover_archive(&[wr(0, 2), wr(2, 5)], &[10; 5], 50).is_ok());
+        // A real partition from the planner must always pass.
+        let usable = topo2().nodes;
+        let per = vec![7u64; 6];
+        let r = partition_balanced(&per, 3, &usable, 36);
+        assert!(ensure_ranges_cover_archive(&r, &per, 42).is_ok());
+    }
+
+    #[test]
+    fn coverage_check_rejects_a_gap_an_overlap_and_a_short_tail() {
+        // Gap: chunk 2 belongs to nobody — its records would be silently missing.
+        assert!(ensure_ranges_cover_archive(&[wr(0, 2), wr(3, 5)], &[10; 5], 50).is_err());
+        // Overlap: chunk 2 decoded twice — records duplicated.
+        assert!(ensure_ranges_cover_archive(&[wr(0, 3), wr(2, 5)], &[10; 5], 50).is_err());
+        // Short tail: the last chunks are never assigned.
+        assert!(ensure_ranges_cover_archive(&[wr(0, 2), wr(2, 4)], &[10; 5], 50).is_err());
+        // Past the end.
+        assert!(ensure_ranges_cover_archive(&[wr(0, 6)], &[10; 5], 50).is_err());
+    }
+
+    #[test]
+    fn coverage_check_rejects_a_header_count_the_chunk_table_disagrees_with() {
+        // The two numbers are recorded independently; disagreement means corruption,
+        // and this is the whole-archive oracle the sharded path was missing.
+        let e = ensure_ranges_cover_archive(&[wr(0, 5)], &[10; 5], 49).unwrap_err();
+        assert!(e.to_string().contains("corrupted"), "got: {e}");
     }
 
     #[test]

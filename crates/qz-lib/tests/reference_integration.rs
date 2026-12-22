@@ -599,7 +599,7 @@ fn valid_archive(d: &std::path::Path) -> (Vec<u8>, PathBuf, String, String) {
 //
 // A v5 reference archive is: [v5 front header][interleaved blocks][directory
 // footer body][20-byte locator @ EOF].
-// Locator: footer_len u64(8) | footer_crc32 u32(4) | "QZFOOTR1" 8B.
+// Locator: footer_len u64(8) | footer_crc32 u32(4) | `v5_layout::FOOTER_MAGIC` 8B.
 // Footer body: num_reads u64(8) | num_chunks u32(4) | n_entries u32(4) = 16-byte
 //   prefix, then per entry ENTRY_BYTES = chunk_index u32(4) role u8(1) mate u8(1)
 //   codec u8(1) offset u64(8) length u64(8) record_count u64(8) = 31.
@@ -609,8 +609,8 @@ fn valid_archive(d: &std::path::Path) -> (Vec<u8>, PathBuf, String, String) {
 // the same-named StreamRole; only headers/quality fold by mate (handled below).
 
 const ENTRY_BYTES: usize = 31; // chunk_index(4)+role(1)+mate(1)+codec(1)+off(8)+len(8)+rc(8)
-const V5_LOCATOR_LEN: usize = 20;
-const V5_FOOTER_PREFIX: usize = 8 + 4 + 4; // num_reads + num_chunks + n_entries
+use qz_lib::compression::v5_layout::LOCATOR_LEN as V5_LOCATOR_LEN;
+use qz_lib::compression::v5_layout::FOOTER_PREFIX as V5_FOOTER_PREFIX;
 
 #[derive(Clone, Copy)]
 struct FEntry {
@@ -646,7 +646,7 @@ fn v5_footer_crc(footer: &[u8]) -> u32 {
 /// `(footer_start, footer_len)` from the trailing 20-byte locator at EOF.
 fn v5_footer_span(bytes: &[u8]) -> (usize, usize) {
     let loc = bytes.len() - V5_LOCATOR_LEN;
-    assert_eq!(&bytes[loc + 12..], b"QZFOOTR1", "not a v5 archive");
+    assert_eq!(&bytes[loc + 12..], &qz_lib::compression::v5_layout::FOOTER_MAGIC, "not a v5 archive");
     let footer_len = u64::from_le_bytes(bytes[loc..loc + 8].try_into().unwrap()) as usize;
     (loc - footer_len, footer_len)
 }
@@ -1136,9 +1136,9 @@ fn legacy_f1_marker_rejected_with_recompress_hint() {
     std::fs::write(&p, &hdr).unwrap();
     // Via the PUBLIC decompress dispatch: a legacy-0xF1 v4 archive is not a v5
     // archive, so it falls through to the `legacy_marker` probe, which rejects it
-    // with a recompress hint rather than silently mis-decoding it. (The v5-only
-    // predicate `is_reference_archive` now returns `Ok(false)` for it — the
-    // recompress-hint rejection lives in the decompress/verify dispatch.)
+    // with a recompress hint rather than silently mis-decoding it. (`ArchiveKind::of`
+    // answers `None` for it — the recompress-hint rejection lives in the
+    // decompress/verify dispatch.)
     let dc = qz_lib::cli::DecompressConfig {
         input: p.clone(),
         output: vec![dir.path().join("out")],
@@ -1215,13 +1215,14 @@ fn reference_direct_encode_smoke() {
     assert_eq!(bytes[2], 5, "v5 chunk-major version");
     assert_eq!(bytes[3], 2, "reference archive_type");
 
-    // The public classifier identifies it as a reference archive (parses the v5
-    // front header). The encoder runs `validate_reference_directory` as a
+    // The public classifier identifies it as a paired-reference archive (parses the
+    // v5 front header). The encoder runs `validate_reference_directory` as a
     // self-check before writing the footer, so a successful compress proves the
     // directory validated; v5 never back-patches a footer offset.
-    assert!(
-        qz_lib::compression::is_reference_archive(&out).expect("is_reference_archive"),
-        "v5 reference archive must classify as reference"
+    assert_eq!(
+        qz_lib::compression::ArchiveKind::of(&out).expect("ArchiveKind::of"),
+        Some(qz_lib::compression::ArchiveKind::PairedRef),
+        "v5 reference archive must classify as paired-reference"
     );
 }
 
@@ -3102,4 +3103,362 @@ fn reference_interleaved_roundtrip_type2() {
     let (de1, de2) = deinterleave_ref(&content);
     assert_eq!(de1, s1, "de-interleaved R1 must match original R1");
     assert_eq!(de2, s2, "de-interleaved R2 must match original R2");
+}
+
+/// The contract a NUMA-sharded verify rests on: per-range deep-verify digests,
+/// folded left to right with `crc32_combine`, must equal the WHOLE-archive deep
+/// verify exactly — per mate, and for the byte totals.
+///
+/// This is the piece that can be silently wrong: a CRC fold is order-bound, so a
+/// gap, an overlap, or ranges applied out of order still yields a plausible
+/// 32-bit number. Several tilings are checked, plus an explicit demonstration
+/// that an out-of-order fold does NOT match, so the test cannot pass by the
+/// combine being a no-op.
+///
+/// KNOWN BLIND SPOT, stated rather than hidden: `make_synthetic_dataset` gives R1
+/// and R2 the SAME read length, so per-range byte totals are equal per mate.
+/// Passing the wrong mate's LENGTH to `crc32_combine` is therefore invisible
+/// here. That specific error is covered by `crc_combine`'s own tests, which sweep
+/// many distinct lengths and split points against the sequential CRC.
+#[test]
+fn verify_reference_ranges_fold_to_the_whole_archive() {
+    use qz_lib::compression::crc_combine::crc32_combine;
+
+    let d = tempfile::tempdir().unwrap();
+    let (refp, r1p, r2p, _s1, _s2) = make_synthetic_dataset(d.path());
+    let out = d.path().join("p.qz");
+    let mut c = cfg_ref(r1p, r2p, out.clone(), d.path().to_path_buf(), refp);
+    c.advanced.chunk_records = 64; // force several chunks
+    qz_lib::compression::compress(&c).unwrap();
+
+    let layout = qz_lib::compression::read_chunk_layout(&out).unwrap();
+    assert_eq!(layout.archive_type, 2, "expected a paired reference archive");
+    let n = layout.num_chunks;
+    assert!(n >= 3, "need several chunks for a tiling to mean anything (got {n})");
+
+    // Whole-archive deep verify = the oracle.
+    let whole = qz_lib::compression::verify(&qz_lib::cli::VerifyConfig {
+        input: out.clone(),
+        working_dir: d.path().to_path_buf(),
+        num_threads: 1,
+        fast: false,
+    })
+    .unwrap();
+
+    let fold = |ranges: &[(u32, u32)]| -> ((u32, u64), (u32, u64)) {
+        let mut acc: Option<((u32, u64), (u32, u64))> = None;
+        for &(a, b) in ranges {
+            let part = qz_lib::compression::verify_reference_range(&out, a, b, 0).unwrap();
+            acc = Some(match acc {
+                None => part,
+                Some((p1, p2)) => (
+                    (crc32_combine(p1.0, part.0.0, part.0.1), p1.1 + part.0.1),
+                    (crc32_combine(p2.0, part.1.0, part.1.1), p2.1 + part.1.1),
+                ),
+            });
+        }
+        acc.unwrap()
+    };
+
+    // One whole-archive range gives the per-mate byte totals the fold must match.
+    let single = qz_lib::compression::verify_reference_range(&out, 0, n, 0).unwrap();
+
+    for ranges in &[
+        (0..n).map(|i| (i, i + 1)).collect::<Vec<_>>(), // every chunk its own range
+        vec![(0, n / 2), (n / 2, n)],                   // two halves
+        vec![(0, 1), (1, n)],                           // uneven split
+    ] {
+        let ((c1, b1), (c2, b2)) = fold(ranges);
+        assert_eq!(c1, whole.crc32, "R1 CRC mismatch for tiling {ranges:?}");
+        assert_eq!(
+            c2,
+            whole.r2_crc32.expect("paired reference reports an R2 CRC"),
+            "R2 CRC mismatch for tiling {ranges:?}"
+        );
+        assert_eq!(b1, single.0.1, "R1 byte total for tiling {ranges:?}");
+        assert_eq!(b2, single.1.1, "R2 byte total for tiling {ranges:?}");
+        assert_eq!(b1 + b2, whole.total_bytes, "byte total for tiling {ranges:?}");
+    }
+
+    // Anti-vacuity: the fold must depend on ORDER. If reversing the ranges still
+    // matched, the combine would be doing nothing and every assertion above would
+    // be meaningless.
+    let mut reversed: Vec<(u32, u32)> = (0..n).map(|i| (i, i + 1)).collect();
+    reversed.reverse();
+    let ((rc1, _), _) = fold(&reversed);
+    assert_ne!(
+        rc1, whole.crc32,
+        "an out-of-order fold matched the in-order one -- the combine is not \
+         order-sensitive, so this test proves nothing"
+    );
+}
+
+#[test]
+fn reference_paired_mates_with_different_line_endings_are_refused() {
+    // A v5 archive carries ONE line-ending flag for BOTH mates, so a pair whose mates
+    // disagree cannot be represented. Plain paired compress already refuses this
+    // (`paired_mates_with_different_line_endings_are_refused` in integration_test.rs);
+    // reference-paired read only `input[0]` and stamped R1's ending onto the archive,
+    // so decode re-emitted R2 with line endings it never had — qz FABRICATING bytes,
+    // not just dropping them. Measured on 1,000 real chr20 pairs: R2 came back 3,999
+    // bytes larger than the input, every one an invented CR.
+    let d = tempfile::tempdir().unwrap();
+    let refseq = make_seq(600, 11);
+    let rf = d.path().join("ref.fa");
+    {
+        let mut s = String::from(">c\n");
+        s.push_str(std::str::from_utf8(&refseq).unwrap());
+        s.push('\n');
+        w(&rf, &s);
+    }
+    // R1 CRLF, R2 LF. Same reads either way — only the terminators differ.
+    let mut s1 = String::new();
+    let mut s2 = String::new();
+    for (i, &st) in [0usize, 100, 240].iter().enumerate() {
+        let q = "I".repeat(120);
+        let a = std::str::from_utf8(&refseq[st..st + 120]).unwrap();
+        let b = std::str::from_utf8(&refseq[(st + 80)..(st + 200)]).unwrap();
+        s1.push_str(&format!("@read_{i}/1\r\n{a}\r\n+\r\n{q}\r\n"));
+        s2.push_str(&format!("@read_{i}/2\n{b}\n+\n{q}\n"));
+    }
+    let r1p = d.path().join("r1.fastq");
+    let r2p = d.path().join("r2.fastq");
+    w(&r1p, &s1);
+    w(&r2p, &s2);
+
+    let c = cfg_ref(r1p, r2p, d.path().join("o.qz"), d.path().to_path_buf(), rf);
+    let err = qz_lib::compression::compress(&c)
+        .expect_err("reference-paired mates with different line endings must be refused");
+    let msg = format!("{err:#}");
+    // Assert on the line-ending message specifically. Merely asserting that compress
+    // errored would be satisfied by any unrelated failure (a bad reference, a mapping
+    // problem) and would pass without the guard existing.
+    assert!(msg.contains("line ending"), "must refuse for the line endings, got: {msg}");
+}
+
+/// A reference archive whose reads all match the reference EXACTLY has empty
+/// edit streams, and the encoder emits one well-formed zero-length block for
+/// each rather than no block at all — a 12-byte frame.
+///
+/// This is the end-to-end guard that an empty block frame is VALID, and it now
+/// guards the SHARED parser. Reference's edit streams are block STREAMS
+/// (`[num_blocks][frame][frame]...`) read by `streams::decode_block_payloads`,
+/// which no longer decodes the 12-byte header itself: it walks the stream with
+/// `bsc::parse_block_frame_prefix`. Measured (Task 6): adding
+/// `if block_len == 0 { bail!(...) }` to `parse_block_frame_prefix` reddens THIS
+/// test, and it fails with that bail's own message — so the guard discriminates
+/// rather than tripping some later truncation check.
+///
+/// (Before site 7 was migrated the same sabotage of `parse_block_frame` left this
+/// test green, because the stream walker parsed headers by hand. That is why the
+/// migration mattered.) Two unit-level tests cover the same rule directly:
+/// `bsc::tests::parse_block_frame_prefix_accepts_an_empty_frame` and
+/// `streams::tests::decode_block_payloads_accepts_an_empty_frame`.
+#[test]
+fn reference_archive_with_zero_edits_verifies_fast_and_deep() {
+    use qz_lib::cli::VerifyConfig;
+    let td = tempfile::TempDir::new().unwrap();
+    let (fa, fq) = (td.path().join("ref.fa"), td.path().join("r1.fastq"));
+
+    // Deterministic reference, and reads taken verbatim from it -> zero edits.
+    let mut rng: u64 = 0x9E3779B97F4A7C15;
+    let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
+    let refseq: String = (0..20_000).map(|_| b"ACGT"[(next() % 4) as usize] as char).collect();
+    let mut fa_buf = String::from(">chr1\n");
+    for c in refseq.as_bytes().chunks(60) {
+        fa_buf.push_str(std::str::from_utf8(c).unwrap());
+        fa_buf.push('\n');
+    }
+    std::fs::write(&fa, fa_buf).unwrap();
+    let mut fq_buf = String::new();
+    for i in 0..2000 {
+        let p = (next() % (20_000 - 150)) as usize;
+        fq_buf.push_str(&format!("@read{i}\n{}\n+\n{}\n", &refseq[p..p + 150], "I".repeat(150)));
+    }
+    std::fs::write(&fq, fq_buf).unwrap();
+
+    let arc = td.path().join("ref.qz");
+    let cfg = qz_lib::cli::CompressConfig {
+        input: vec![fq],
+        output: arc.clone(),
+        working_dir: td.path().to_path_buf(),
+        threads: 2,
+        reference: Some(qz_lib::cli::ReferenceOptions {
+            reference: fa,
+            reference_index: None,
+            reference_fast: false,
+            reference_window: 4,
+        }),
+        force: true,
+        ..qz_lib::cli::CompressConfig::default()
+    };
+    qz_lib::compression::compress(&cfg).expect("reference compress");
+
+    for fast in [false, true] {
+        let vc = VerifyConfig {
+            input: arc.clone(),
+            working_dir: td.path().to_path_buf(),
+            num_threads: 1,
+            fast,
+        };
+        qz_lib::compression::verify(&vc)
+            .unwrap_or_else(|e| panic!("zero-edit reference verify (fast={fast}): {e:#}"));
+    }
+}
+
+/// PAIRED (`archive_type == 2`) analogue of
+/// `reference_archive_with_zero_edits_verifies_fast_and_deep`, which builds a
+/// `input: vec![fq]` archive and therefore only ever exercises
+/// `verify_reference_single`.
+///
+/// Both mates are taken verbatim from the reference (R2 reverse-complemented, the
+/// realistic FR orientation), so every read maps with ZERO edits and the encoder
+/// emits an empty `EditPos` / `EditBase` block for each `(chunk, mate)` group —
+/// the 12-byte frame (`block_len == 0`) that the plan's Global Constraint
+/// declares VALID. The archive is then verified BOTH ways, so the paired
+/// verifier's acceptance of that frame is measured rather than inferred, and
+/// round-tripped so the claim is backed by the original bytes and not by
+/// `qz verify` agreeing with its own decode path.
+#[test]
+fn reference_paired_archive_with_zero_edits_verifies_fast_and_deep() {
+    use qz_lib::cli::VerifyConfig;
+    let td = tempfile::TempDir::new().unwrap();
+    let fa = td.path().join("ref.fa");
+    let r1p = td.path().join("r1.fastq");
+    let r2p = td.path().join("r2.fastq");
+
+    // Deterministic reference, and reads taken verbatim from it -> zero edits.
+    let mut rng: u64 = 0x9E3779B97F4A7C15;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let refseq: Vec<u8> = (0..20_000).map(|_| b"ACGT"[(next() % 4) as usize]).collect();
+    let mut fa_buf = String::from(">chr1\n");
+    for c in refseq.chunks(60) {
+        fa_buf.push_str(std::str::from_utf8(c).unwrap());
+        fa_buf.push('\n');
+    }
+    std::fs::write(&fa, fa_buf).unwrap();
+
+    fn revcomp(seq: &[u8]) -> Vec<u8> {
+        seq.iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                other => other,
+            })
+            .collect()
+    }
+
+    let q = "I".repeat(150);
+    let (mut s1, mut s2) = (String::new(), String::new());
+    for i in 0..2000 {
+        let p = (next() % (20_000 - 400)) as usize;
+        let a = &refseq[p..p + 150];
+        let b = revcomp(&refseq[p + 200..p + 350]);
+        s1.push_str(&format!("@read{i}/1\n{}\n+\n{q}\n", std::str::from_utf8(a).unwrap()));
+        s2.push_str(&format!("@read{i}/2\n{}\n+\n{q}\n", std::str::from_utf8(&b).unwrap()));
+    }
+    w(&r1p, &s1);
+    w(&r2p, &s2);
+
+    let arc = td.path().join("ref_paired.qz");
+    let cfg = cfg_ref(r1p, r2p, arc.clone(), td.path().to_path_buf(), fa.clone());
+    qz_lib::compression::compress(&cfg).expect("reference-paired compress");
+
+    // MEASURED, not assumed: the edit streams really are empty frames. Each is a
+    // `streams::write_block_stream` payload: [num_blocks u32][frame...], and an
+    // empty block is the bare 12-byte [block_len=0][record_count][crc32] header.
+    let bytes = std::fs::read(&arc).unwrap();
+    let v = fview(&bytes);
+    let mut edit_entries = 0usize;
+    for e in v.entries.iter().filter(|e| e.role == R_EDITPOS || e.role == R_EDITBASE) {
+        edit_entries += 1;
+        let s = e.offset as usize;
+        let payload = &bytes[s..s + e.length as usize];
+        // 4-byte num_blocks + one 12-byte frame and nothing else.
+        assert_eq!(e.length, 16, "edit entry (role {}) is not one empty frame", e.role);
+        assert_eq!(read_u32(payload, 0), 1, "expected exactly one block");
+        assert_eq!(read_u32(payload, 4), 0, "expected block_len == 0 (empty frame)");
+    }
+    // 1 chunk x 2 mates x {EditPos, EditBase}. Guards against the whole check
+    // silently becoming vacuous if the encoder stops emitting the entries.
+    assert_eq!(edit_entries, 4, "expected 4 empty edit entries, got {edit_entries}");
+
+    for fast in [false, true] {
+        let vc = VerifyConfig {
+            input: arc.clone(),
+            working_dir: td.path().to_path_buf(),
+            num_threads: 1,
+            fast,
+        };
+        qz_lib::compression::verify(&vc).unwrap_or_else(|e| {
+            panic!("zero-edit reference-paired verify (fast={fast}): {e:#}")
+        });
+    }
+
+    assert_roundtrip(td.path(), arc, "zeroedit_paired", &s1, &s2);
+}
+
+/// The declared base counts of the two reference globals — `PackedBacking`
+/// (consensus) and `NBitmap` — must agree, and flipping one in the directory
+/// must be REJECTED by `verify --fast`.
+///
+/// **Which guard rejects it, and why that matters.** The sole guard is
+/// `validate_reference_directory` (reference/format.rs), run inside `open_ref`
+/// BEFORE any walk: `"N-bitmap record_count {} != backing record_count {}"`. A
+/// directory whose two globals disagree never reaches `fast_verify_walk` at all.
+///
+/// `verify_reference`'s fast branch once carried a SECOND, post-walk comparison
+/// of the two counts its decomposer accumulated. That was deleted as dead code:
+/// for a directory that passes the validator, `fast_verify_walk` pins each
+/// entry's `rc_sum` to that entry's own `record_count` (bailing otherwise), so
+/// the two accumulated values were exactly the two record_counts the validator
+/// had already proved equal. Measured, not argued: deleting the post-walk
+/// comparison leaves this test green; deleting the validator's check reddens it
+/// (the failure then comes from the walker's `block record_count sum ... != ...`,
+/// a different message).
+///
+/// The assertion therefore names the validator's message specifically. Asserting
+/// only that an error was raised would be a tautology — this corrupt archive
+/// fails at several later points too.
+#[test]
+fn reference_fast_verify_rejects_a_flipped_nbitmap_base_count() {
+    use qz_lib::cli::VerifyConfig;
+    let d = tempfile::TempDir::new().unwrap();
+    let (bytes, _path, _s1, _s2) = valid_archive(d.path());
+
+    // Entry wire layout: chunk_index u32(4) role u8(1) mate u8(1) codec u8(1)
+    // offset u64(8) length u64(8) record_count u64(8) -> record_count at +23.
+    const RC_OFF: usize = 4 + 1 + 1 + 1 + 8 + 8;
+    let nb = find_role(&fview(&bytes), R_NBITMAP);
+    let mut b = bytes.clone();
+    let rc_abs = nb.abs + RC_OFF;
+    let bumped = read_u64(&b, rc_abs) + 1;
+    b[rc_abs..rc_abs + 8].copy_from_slice(&bumped.to_le_bytes());
+    // Refresh the locator CRC so the generic footer-CRC check passes and the
+    // count guard under test is what rejects.
+    v5_refresh_footer_crc(&mut b);
+
+    let archive = d.path().join("nbitmap_count_flipped.qz");
+    std::fs::write(&archive, &b).unwrap();
+    let vc = VerifyConfig {
+        input: archive,
+        working_dir: d.path().to_path_buf(),
+        num_threads: 1,
+        fast: true,
+    };
+    let err = qz_lib::compression::verify(&vc)
+        .expect_err("a flipped NBitmap base count must be rejected by fast verify");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("N-bitmap record_count"),
+        "must reject on the declared-count relation, got: {msg}"
+    );
 }

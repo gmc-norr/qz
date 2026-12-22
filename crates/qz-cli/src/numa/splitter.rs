@@ -8,6 +8,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
+use qz_lib::limits::FASTQ_RECORD_MAX_BYTES;
+
 pub use qz_lib::compression::ByteRange;
 
 /// A paired split: matching record-index ranges in R1 and R2.
@@ -38,10 +40,6 @@ impl std::fmt::Display for MateCountMismatch {
     }
 }
 impl std::error::Error for MateCountMismatch {}
-
-/// Largest plausible single FASTQ record, in bytes (mirrors qz-lib
-/// `PER_RECORD_MAX_BYTES` = 63 MiB). Used only as a sanity bound on scans.
-const PER_RECORD_MAX_BYTES: u64 = 63 << 20;
 
 /// Split a seekable plaintext FASTQ into EXACTLY `n` contiguous record-aligned
 /// ranges (spec §4.2). `n >= 2`.
@@ -293,8 +291,11 @@ fn read_lines_from(file: &mut File, from: u64, max_lines: usize) -> Result<Vec<(
         let mut buf = Vec::new();
         let n = reader.read_until(b'\n', &mut buf)?;
         if n == 0 { break; }
-        if buf.len() as u64 > PER_RECORD_MAX_BYTES {
-            bail!("FASTQ line at offset {off} exceeds the {PER_RECORD_MAX_BYTES}-byte record cap");
+        // Sanity bound on scans only: qz-lib's FASTQ_RECORD_MAX_BYTES is the real
+        // encode-side cap (see its doc comment for why); this just rejects an
+        // obviously-corrupt/hostile input early instead of buffering it forever.
+        if buf.len() > FASTQ_RECORD_MAX_BYTES {
+            bail!("FASTQ line at offset {off} exceeds the {FASTQ_RECORD_MAX_BYTES}-byte record cap");
         }
         let start = off;
         off += n as u64;
@@ -564,5 +565,34 @@ mod tests {
         std::fs::write(&p2, &r1).unwrap();
         let err = split_paired(&p1, &p2, 4).unwrap_err();
         assert!(err.downcast_ref::<SplitTooFewRecords>().is_some(), "want SplitTooFewRecords, got {err}");
+    }
+
+    /// BEHAVIOURAL: drives `read_lines_from`'s record-cap guard at the cap and at
+    /// cap+1. `read_until(b'\n', &mut buf)` includes the newline byte in `buf`, so
+    /// a line of `FASTQ_RECORD_MAX_BYTES - 1` content bytes + one `'\n'` makes
+    /// `buf.len() == FASTQ_RECORD_MAX_BYTES` exactly (the guard is `>`, not `>=`,
+    /// so this must be ACCEPTED), while a line of `FASTQ_RECORD_MAX_BYTES` content
+    /// bytes + one `'\n'` makes `buf.len() == FASTQ_RECORD_MAX_BYTES + 1` (must be
+    /// REJECTED).
+    #[test]
+    fn read_lines_from_boundary_at_and_above_record_cap() {
+        let td = tempfile::TempDir::new().unwrap();
+
+        let at_cap = td.path().join("at_cap.fastq");
+        let mut content = vec![b'A'; FASTQ_RECORD_MAX_BYTES - 1];
+        content.push(b'\n');
+        std::fs::write(&at_cap, &content).unwrap();
+        let mut f = File::open(&at_cap).unwrap();
+        let lines = read_lines_from(&mut f, 0, 1).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].1.len(), FASTQ_RECORD_MAX_BYTES, "at-cap line must be accepted");
+
+        let over_cap = td.path().join("over_cap.fastq");
+        let mut content = vec![b'A'; FASTQ_RECORD_MAX_BYTES];
+        content.push(b'\n');
+        std::fs::write(&over_cap, &content).unwrap();
+        let mut f = File::open(&over_cap).unwrap();
+        let err = read_lines_from(&mut f, 0, 1).unwrap_err();
+        assert!(err.to_string().contains("record cap"), "error was: {err}");
     }
 }

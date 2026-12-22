@@ -92,15 +92,15 @@ fn v5_compress_to_stdout_roundtrips() {
         "expected archive version 5, got {}",
         archive_bytes[2]
     );
-    // last 8 bytes = "QZFOOTR1" trailing locator magic
+    // last 8 bytes = the trailing locator magic (`v5_layout::FOOTER_MAGIC`)
     let tail = archive_bytes
         .len()
         .checked_sub(8)
         .expect("archive shorter than 8 bytes");
     assert_eq!(
         &archive_bytes[tail..],
-        b"QZFOOTR1",
-        "archive does not end with QZFOOTR1 footer magic"
+        &qz_lib::compression::v5_layout::FOOTER_MAGIC,
+        "archive does not end with the v5 footer magic"
     );
 
     // --- decompress and compare ---
@@ -193,8 +193,8 @@ fn paired_v5_compress_to_stdout_roundtrips() {
     assert_eq!(b[3], 1, "expected archive_type 1 (paired), got {}", b[3]);
     assert_eq!(
         &b[b.len() - 8..],
-        b"QZFOOTR1",
-        "archive does not end with QZFOOTR1 footer magic"
+        &qz_lib::compression::v5_layout::FOOTER_MAGIC,
+        "archive does not end with the v5 footer magic"
     );
 
     // --- decompress to a prefix and compare both mates ---

@@ -32,15 +32,33 @@ const LIBBSC_CODER_QLFC_ADAPTIVE: c_int = 2;
 // Features (bitmask)
 const LIBBSC_FEATURE_FASTMODE: c_int = 1;
 const LIBBSC_FEATURE_MULTITHREADING: c_int = 2;
-#[cfg(feature = "cuda")]
 const LIBBSC_FEATURE_CUDA: c_int = 8;
 
-/// Runtime GPU gate (cuda builds only). A `--features cuda` binary uses the GPU BWT by
-/// default; `QZ_GPU=off` (set directly, or by the `--gpu off` CLI flag — which also reaches
-/// NUMA worker processes through the inherited environment) forces the CPU BWT path instead.
+/// Actual-block floor for libbsc's OpenMP multithreaded BWT.
+///
+/// libbsc's MT-BWT intermittently produces a corrupt stream — and can crash the
+/// process outright — on SMALL, highly repetitive blocks, via a parallel
+/// suffix-sort race on near-equal suffixes when the per-thread partitions are
+/// tiny. Re-measured 2026-09-03 against the vendored libbsc: a 640 KiB block of
+/// byte-identical short reads SIGSEGVs (3/3 attempts), while 320 KiB and every
+/// size from 1 MiB to 16 MiB are clean over 20 reps each. The bug is live, not
+/// historical.
+///
+/// 16 MiB is ~25x the largest observed failure (~640 KiB). Every caller that
+/// reaches an MT entry point MUST gate on the ACTUAL block length against this
+/// constant — the target/configured block size is not a safe proxy, which is
+/// precisely the defect fixed in 604fae1.
+///
+/// See `finding_ultra_mtbsc_degenerate_corruption`.
+pub(crate) const MIN_MT_BLOCK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Runtime GPU gate. The GPU BWT is used by default whenever a backend is actually
+/// available — either a `--features cuda` build (libcubwt linked in) or the default build
+/// with a `libqz_gpu.so` plugin loadable at runtime (see `super::gpu_plugin`). `QZ_GPU=off`
+/// (set directly, or by the `--gpu off` CLI flag — which also reaches NUMA worker processes
+/// through the inherited environment) forces the CPU BWT path instead.
 /// Recognized falsey values: `off`, `0`, `false`. Read once and cached; the CLI sets the env
 /// before any compression, so the cache always observes the final value.
-#[cfg(feature = "cuda")]
 pub(crate) fn gpu_enabled() -> bool {
     use std::sync::OnceLock;
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -52,13 +70,37 @@ pub(crate) fn gpu_enabled() -> bool {
     })
 }
 
-/// Returns LIBBSC_FEATURE_CUDA only when the `cuda` feature is built AND the GPU is enabled at
-/// runtime (`QZ_GPU` / `--gpu`); 0 otherwise. Output is byte-identical either way — the gate
-/// only selects the BWT backend, never the archive bytes.
+/// Feature bits for the **encode** direction.
+///
+/// In a `cuda` build this is just [`cuda_feature`]. In the portable plugin build it is
+/// always `0`, because [`super::gpu_plugin`] is decode-only. Passing the CUDA bit here
+/// anyway would be actively harmful, not merely useless: libbsc's `bsc_bwt_gpu_encode`
+/// takes a process-global `bwt_cuda_lock` and performs a real device allocation for
+/// every block *before* calling `libcubwt_bwt` — which our shim declines. That would
+/// serialize an otherwise fully parallel compress behind a lock, to do no GPU work.
+#[inline]
+fn cuda_feature_encode() -> c_int {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_feature()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        0
+    }
+}
+
+/// Feature bits for the **decode** direction, and for `bsc_init`.
+///
+/// Returns `LIBBSC_FEATURE_CUDA` only when a GPU backend genuinely exists (a `cuda`
+/// build, or the plugin loaded and its device probe passed) AND the GPU is enabled at
+/// runtime (`QZ_GPU` / `--gpu`); `0` otherwise. Output is byte-identical either way —
+/// the gate selects the BWT backend, never the archive bytes.
 #[inline]
 fn cuda_feature() -> c_int {
     #[cfg(feature = "cuda")]
     {
+        // Statically linked libcubwt: the backend always exists in this build.
         if gpu_enabled() {
             LIBBSC_FEATURE_CUDA
         } else {
@@ -67,7 +109,15 @@ fn cuda_feature() -> c_int {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        0
+        // Default portable build: the backend exists only if the optional
+        // `libqz_gpu.so` plugin was loadable. `gpu_backend_available()` already
+        // honors `QZ_GPU=off` (it refuses to load the plugin at all), so this is
+        // the single source of truth for "can libbsc use the GPU right now".
+        if super::gpu_plugin::gpu_backend_available() {
+            LIBBSC_FEATURE_CUDA
+        } else {
+            0
+        }
     }
 }
 
@@ -80,6 +130,80 @@ pub fn cuda_device_available() -> bool {
     }
     let (mut free, mut total) = (0usize, 0usize);
     unsafe { cudaMemGetInfo(&mut free, &mut total) == 0 && free > 0 }
+}
+
+/// Whether a GPU BWT backend can actually be used in this process, right now.
+///
+/// This is the build-agnostic answer the CLIs need for `--gpu require`, and it is
+/// deliberately stricter than "was this compiled with GPU support":
+/// - `cuda` build: the statically linked libcubwt **and** a queryable device.
+/// - portable build: the optional `libqz_gpu.so` plugin loaded **and** its device
+///   probe succeeded (see [`super::gpu_plugin`]).
+///
+/// Both arms honor `QZ_GPU=off`, so `--gpu off` makes this `false` in either build.
+pub fn gpu_backend_usable() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        gpu_enabled() && cuda_device_available()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        super::gpu_plugin::gpu_backend_available()
+    }
+}
+
+/// Whether this build can use the GPU for the **encode** direction (forward BWT).
+///
+/// `false` in the portable plugin build, which is decode-only by design (see
+/// [`super::gpu_plugin`]). The CLIs need this because `--gpu require` on `compress`
+/// would otherwise be wrong in both directions there: with a plugin present it would
+/// report the guarantee met while 100% of the BWT ran on the CPU, and with no plugin
+/// it would hard-fail a compress the GPU was never going to touch.
+pub fn gpu_accelerates_encode() -> bool {
+    cfg!(feature = "cuda")
+}
+
+/// The message `--gpu require` should fail with. The two builds become unusable for
+/// different reasons and the operator's fix differs, so the guidance is not shared:
+/// a portable build far more often lacks the *plugin* than the hardware.
+pub fn gpu_require_error() -> String {
+    #[cfg(feature = "cuda")]
+    {
+        "--gpu require: no usable CUDA device detected (cudaMemGetInfo failed). \
+         Omit --gpu require to allow the CPU-BWT fallback."
+            .to_string()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        use super::gpu_plugin::BackendStatus;
+        let searched = match std::env::var("QZ_GPU_PLUGIN") {
+            Ok(p) if p.is_empty() => {
+                "QZ_GPU_PLUGIN is set to empty, i.e. explicitly no plugin".to_string()
+            }
+            Ok(p) => format!("QZ_GPU_PLUGIN={p}"),
+            Err(_) => "the executable's directory, then the loader search path".to_string(),
+        };
+        // Naming the ACTUAL failure matters: telling an operator to install a plugin they
+        // already have (their GPU is simply busy or absent) sends them down the wrong path.
+        match super::gpu_plugin::backend_status() {
+            BackendStatus::Ready => "--gpu require: a GPU backend is available.".to_string(),
+            BackendStatus::Disabled => "--gpu require: the GPU is disabled by QZ_GPU. Remove \
+                 QZ_GPU=off (or --gpu off) to use the GPU."
+                .to_string(),
+            BackendStatus::NoDevice => {
+                "--gpu require: the GPU plugin loaded, but no usable CUDA device answered a \
+                 test allocation — no driver, no visible device (CUDA_VISIBLE_DEVICES?), or \
+                 the device is out of memory. Omit --gpu require to allow the CPU-BWT fallback."
+                    .to_string()
+            }
+            BackendStatus::NoLibrary => format!(
+                "--gpu require: no GPU BWT plugin found. This build loads the GPU at runtime \
+                 from an optional plugin: build it with scripts/build-gpu-plugin.sh and place \
+                 libqz_gpu.so next to the binary, or point QZ_GPU_PLUGIN at it. (Searched: \
+                 {searched}.) Omit --gpu require to allow the CPU-BWT fallback."
+            ),
+        }
+    }
 }
 
 /// Query GPU VRAM and warn if it's too small for BWT at the given block size.
@@ -124,6 +248,10 @@ pub fn check_cuda_vram(max_block_bytes: usize) {
     }
 }
 
+/// No-op in the portable build, and correctly so: this warning is about the *forward*
+/// BWT's ~20.5× device-memory appetite, and the runtime plugin never runs the forward
+/// BWT on the GPU (`super::gpu_plugin` is decode-only). The inverse BWT's allocation
+/// failing is already handled — libbsc falls back to the CPU per block.
 #[cfg(not(feature = "cuda"))]
 pub fn check_cuda_vram(_max_block_bytes: usize) {}
 
@@ -131,7 +259,7 @@ pub fn check_cuda_vram(_max_block_bytes: usize) {}
 const LIBBSC_HEADER_SIZE: usize = 28;
 
 // Block size (matching official SPRING: 25 MB blocks for better compression)
-const BSC_BLOCK_SIZE: usize = 25 * 1024 * 1024; // 25 MB
+pub(super) const BSC_BLOCK_SIZE: usize = 25 * 1024 * 1024; // 25 MB
 
 #[link(name = "libbsc", kind = "static")]
 unsafe extern "C" {
@@ -175,17 +303,33 @@ unsafe extern "C" {
 /// OpenMP state and break the project's "rayon owns parallelism" invariant
 /// (CLAUDE.md). Per-call enablement on the few MT entry points works without it.
 ///
-/// `cuda_feature()` evaluates to `LIBBSC_FEATURE_CUDA` only when the `cuda`
-/// Cargo feature is enabled at compile time (zero otherwise). Users opt in to
-/// GPU acceleration via the build flag, so initializing the CUDA path at
-/// startup is the intended behavior for CUDA builds. Non-CUDA builds pay no
-/// cost — the flag literal is `0`.
+/// `cuda_feature()` evaluates to `LIBBSC_FEATURE_CUDA` in two cases: a `cuda` build
+/// (libcubwt statically linked), or the default build when the optional
+/// `libqz_gpu.so` plugin loaded AND a device probe succeeded (see
+/// `super::gpu_plugin`). It is `0` otherwise, so a GPU-less host pays nothing.
+///
+/// Init and every per-block call read the SAME cached `cuda_feature()`, which is what
+/// guarantees libbsc's `bwt_cuda_lock` is initialized (`bsc_bwt_init` only creates it
+/// when passed the CUDA bit) before any block can try to take it.
 static BSC_INIT: Once = Once::new();
 static BSC_INIT_RESULT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
 
 fn ensure_initialized() -> Result<()> {
     BSC_INIT.call_once(|| {
-        let features = LIBBSC_FEATURE_FASTMODE | cuda_feature();
+        // The CUDA bit is passed UNCONDITIONALLY here, and deliberately does NOT go
+        // through `cuda_feature()`. Two reasons:
+        //
+        // 1. It is free and it is the safety property: `bsc_bwt_init` uses the bit
+        //    ONLY to `omp_init_lock(&bwt_cuda_lock)` (bwt.cpp) — no CUDA call — and
+        //    `bsc_st_init` ignores it entirely (st.cpp is compiled without
+        //    LIBBSC_CUDA_SUPPORT). Always initializing the lock means no later
+        //    per-block call can ever find it uninitialized, whatever the gate says.
+        // 2. Routing this through `cuda_feature()` would resolve the GPU plugin at
+        //    init — i.e. dlopen + create a CUDA context + probe the device — in EVERY
+        //    process, including `compress`, whose encode path can never use the GPU in
+        //    the portable build. Measured cost of that mistake: +0.45 s on a 2.95 s
+        //    compress (1M reads). Now the plugin is resolved lazily, on first decode.
+        let features = LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_CUDA;
         let result = unsafe { bsc_init(features) };
         BSC_INIT_RESULT.store(result, std::sync::atomic::Ordering::SeqCst);
     });
@@ -198,13 +342,14 @@ fn ensure_initialized() -> Result<()> {
 
 /// Max OpenMP threads for BSC-internal multithreading.
 ///
-/// Used only by the `*_mt` entry points below. Those entry points MUST NOT be
-/// called concurrently from rayon worker threads — they enable OpenMP per-call
-/// and call `omp_set_num_threads(BSC_MT_THREADS)`, which mutates a
-/// process-wide OpenMP team size. The combined effective parallelism is
-/// `(callers in flight) * BSC_MT_THREADS`; oversubscription past the physical
-/// CPU count is wasteful and can cause memory blowups inside libsais.
-const BSC_MT_THREADS: c_int = 12;
+/// Used only by the `*_mt` entry points below. Each call enables OpenMP and calls
+/// `omp_set_num_threads(BSC_MT_THREADS)`; every caller sets this same value. The
+/// combined effective parallelism is `(callers in flight) * BSC_MT_THREADS`, and every
+/// caller in flight holds a memory-heavy libsais forward-BWT, so the number of callers
+/// MUST be bounded. Ultra compress bounds it to `threads / BSC_MT_THREADS`, capped per
+/// level and fitted to the input (`ultra::fit_blocks`). Never reach these from an unbounded `par_iter`:
+/// past the physical CPU count it is wasted, and it blows up libsais memory.
+pub(crate) const BSC_MT_THREADS: c_int = 12;
 
 /// Compress data using BSC (matching official SPRING settings)
 /// Official SPRING uses -p flag which disables LZP preprocessing
@@ -245,7 +390,7 @@ pub fn compress_with_params(
             lzp_min_len as c_int,
             block_sorter,
             coder,
-            LIBBSC_FEATURE_FASTMODE | cuda_feature(),
+            LIBBSC_FEATURE_FASTMODE | cuda_feature_encode(),
         )
     };
 
@@ -386,10 +531,6 @@ pub fn compress_parallel_with_breakpoints(
     // reliable single-thread adaptive coder (which is fast for small blocks
     // anyway). See finding_ultra_mtbsc_degenerate_corruption.
     const BIG_BLOCK_MT_THRESHOLD: usize = 128 * 1024 * 1024;
-    // Actual-block floor for the MT path. 16 MiB is ~25x the largest observed
-    // failure (~640 KiB) and well below real full-chunk ultra blocks, so MT speed
-    // is preserved where it matters and tiny blocks never reach the buggy path.
-    const MIN_MT_BLOCK_BYTES: usize = 16 * 1024 * 1024;
     if !static_coder && target_block_bytes >= BIG_BLOCK_MT_THRESHOLD {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -458,7 +599,7 @@ fn compress_mt_inner(data: &[u8], lzp_hash_size: i32, lzp_min_len: i32) -> Resul
 
     let compressed_size = unsafe {
         // Limit OpenMP threads per BSC call (only affects MT path, not default rayon path).
-        // Side effect: mutates process-wide OMP team size — see BSC_MT_THREADS doc.
+        // Every caller sets the same team size — see the BSC_MT_THREADS doc for the bound.
         omp_set_num_threads(BSC_MT_THREADS);
         bsc_compress(
             data.as_ptr(),
@@ -468,7 +609,7 @@ fn compress_mt_inner(data: &[u8], lzp_hash_size: i32, lzp_min_len: i32) -> Resul
             lzp_min_len as c_int,
             LIBBSC_BLOCKSORTER_BWT,
             LIBBSC_CODER_QLFC_ADAPTIVE,
-            LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING | cuda_feature(),
+            LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING | cuda_feature_encode(),
         )
     };
 
@@ -483,7 +624,6 @@ fn compress_mt_inner(data: &[u8], lzp_hash_size: i32, lzp_min_len: i32) -> Resul
     output.shrink_to_fit();
     Ok(output)
 }
-
 
 /// Internal helper: compress data by splitting into blocks and compressing each in parallel.
 /// `block_compressor` is called on each block.
@@ -513,7 +653,7 @@ where
         let compressed = block_compressor(data)?;
         // record_count=0: this entry point's archives are decoded via
         // mmap/buffered paths that don't consume record_count.
-        let mut output = Vec::with_capacity(4 + 12 + compressed.len());
+        let mut output = Vec::with_capacity(4 + BLOCK_FRAME_HEADER_LEN + compressed.len());
         output.extend_from_slice(&1u32.to_le_bytes()); // num_blocks = 1
         write_block_frame_header(&mut output, compressed.len() as u32, 0, &compressed);
         output.extend_from_slice(&compressed);
@@ -590,9 +730,16 @@ pub fn decompress_one_block(data: &[u8], max_block_len: usize) -> Result<Vec<u8>
 /// invoking libbsc, so disk corruption is reported with a clear "CRC32
 /// mismatch" error rather than bubbling through libbsc as a cryptic
 /// `block_info failed` or producing silently wrong output.
+/// UNBOUNDED decode — for data this process just produced, never for archive bytes.
+///
+/// No production decode path calls this any more: every archive-facing caller was
+/// moved to [`decompress_parallel_max`] with a bound it can justify (an exact
+/// fixed-width column size, a recorded byte count, or the per-record encode cap).
+/// The remaining callers are benchmarks decoding their own freshly-compressed
+/// buffers. Anything reading an archive MUST supply a bound — the block count in a
+/// BSC stream is limited only by `payload / 12`, so an unbounded decode lets a tiny
+/// crafted input stack 64 MiB blocks into a multi-gigabyte allocation.
 pub fn decompress_parallel(data: &[u8]) -> Result<Vec<u8>> {
-    // Unbounded by default (backward-compatible). Callers decoding UNTRUSTED input
-    // should prefer `decompress_parallel_max` with a known output bound.
     decompress_parallel_max(data, usize::MAX)
 }
 
@@ -617,9 +764,14 @@ pub fn decompress_parallel_max(data: &[u8], max_total: usize) -> Result<Vec<u8>>
 
     let num_blocks = super::read_le_u32(data, 0)? as usize;
 
-    // Each block frame contributes at least 12 bytes of prefix (4 len + 4 record_count + 4 crc)
-    // + 1 byte of payload. Reject obviously malformed inputs before we Vec::with_capacity.
-    if num_blocks > 0 && num_blocks.saturating_mul(13) > data.len().saturating_sub(4) {
+    // Up-front DoS bound: every block carries at least the 12-byte frame header, so
+    // a count that cannot fit even bare headers into the bytes present is rejected
+    // BEFORE `Vec::with_capacity`, and a forged count cannot force a multi-GB
+    // allocation. This is the same acceptance rule as `parse_block_frame_prefix`
+    // (and `decode_block_payloads`, `read_blocks_into`): an empty frame
+    // (`block_len == 0`) is well-framed, and what the codec makes of its payload
+    // is that block's answer, reported under `BSC block {idx}` below.
+    if num_blocks.saturating_mul(BLOCK_FRAME_HEADER_LEN) > data.len().saturating_sub(4) {
         anyhow::bail!(
             "BSC parallel: num_blocks={} exceeds remaining payload ({} bytes)",
             num_blocks,
@@ -627,29 +779,17 @@ pub fn decompress_parallel_max(data: &[u8], max_total: usize) -> Result<Vec<u8>>
         );
     }
 
-    // First pass: collect (block_slice, record_count, expected_crc) tuples
-    let mut offset = 4;
+    // First pass: slice each frame out with the one v5 block-frame parser. Bytes
+    // after the last frame are ignored, as they always were here: callers hand this
+    // decoder exactly one entry's payload, and the trailing-bytes strictness lives
+    // in the whole-slice `parse_block_frame` and in `decode_block_payloads`.
+    let mut rest = &data[4..];
     let mut blocks: Vec<(&[u8], u32, u32)> = Vec::with_capacity(num_blocks);
     for idx in 0..num_blocks {
-        if offset + 12 > data.len() {
-            anyhow::bail!("BSC parallel: truncated block header for block {idx}");
-        }
-        let block_len = super::read_le_u32(data, offset)? as usize;
-        offset += 4;
-        let record_count = super::read_le_u32(data, offset)?;
-        offset += 4;
-        let expected_crc = super::read_le_u32(data, offset)?;
-        offset += 4;
-
-        if offset + block_len > data.len() {
-            anyhow::bail!("BSC parallel: truncated block data for block {idx}");
-        }
-        blocks.push((
-            &data[offset..offset + block_len],
-            record_count,
-            expected_crc,
-        ));
-        offset += block_len;
+        let (frame, tail) = parse_block_frame_prefix(rest)
+            .with_context(|| format!("BSC parallel: block {idx}"))?;
+        blocks.push((frame.payload, frame.record_count, frame.crc));
+        rest = tail;
     }
 
     // Second pass: verify CRC + decompress each block in parallel, short-circuit on first
@@ -686,6 +826,25 @@ pub fn decompress_parallel_max(data: &[u8], max_total: usize) -> Result<Vec<u8>>
     Ok(output)
 }
 
+/// Size in bytes of a block frame header: `block_len(4) + record_count(4) + crc32(4)`.
+///
+/// The one definition of this number IN `qz-lib` — every site that needs the header
+/// size (buffer capacity in `compress_impl::write_role_blocks`, offset bounds in the
+/// parsers below, the per-block DoS bounds in `reference::backing`) reads it here
+/// instead of writing `12` down again. It became the one definition in the final
+/// review of the decode-mesh branch; before that, `compression::BLOCK_PREFIX_SIZE`
+/// and `reference::backing::V4_BLOCK_HEADER_LEN` were two more `= 12` constants for
+/// this same wire fact. Do not reintroduce a local copy.
+///
+/// `bz-lib` is NOT covered by that claim. `bz-lib::compression::decompress` spells
+/// the same 12 out arithmetically, and `bz-lib::compression::compress` hand-writes
+/// the same layout field by field rather than calling [`write_block_frame_header`]
+/// (its own comment says "layout parity"). This constant is `pub(crate)`, so bz-lib
+/// cannot read it without a visibility change. bz both writes and reads its own
+/// copy, so it stays self-consistent under a qz-lib layout change — the cost is a
+/// maintainer who trusts "the one definition" and misses the sibling crate.
+pub(crate) const BLOCK_FRAME_HEADER_LEN: usize = 12;
+
 /// Parsed per-block frame header. Fields match the on-disk layout
 /// `[block_len: u32 LE][record_count: u32 LE][crc32: u32 LE]`.
 pub struct BlockFrameHeader {
@@ -695,16 +854,32 @@ pub struct BlockFrameHeader {
     pub expected_crc: u32,
 }
 
-/// Read a per-block frame header from `reader`. Does NOT read the payload —
-/// caller pulls `block_len` bytes after this returns.
-pub fn read_block_frame_header<R: std::io::Read>(reader: &mut R) -> Result<BlockFrameHeader> {
-    let mut buf = [0u8; 12];
-    reader.read_exact(&mut buf)?;
-    Ok(BlockFrameHeader {
+/// Decode the 12 header bytes. **The only place IN THIS CRATE the field offsets are
+/// SLICED** (`[0..4]` / `[4..8]` / `[8..12]`; `bz-lib`'s decompressor slices its own
+/// copy of the same three fields): both entry points here route through it —
+/// [`read_block_frame_header`] for a `Read`, [`parse_block_frame_prefix`] for a
+/// slice — so a layout change lands in one edit. Total, no validation: the callers
+/// own the bounds they can check.
+///
+/// Every frame parser in this crate reaches the field order and widths through
+/// those two entry points: [`parse_block_frame`], `streams::decode_block_payloads`
+/// and [`decompress_parallel_max`] all walk frames with
+/// [`parse_block_frame_prefix`], so there is one acceptance rule for what a valid
+/// frame is — a 12-byte empty frame included.
+fn decode_block_frame_header(buf: &[u8; BLOCK_FRAME_HEADER_LEN]) -> BlockFrameHeader {
+    BlockFrameHeader {
         block_len: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
         record_count: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
         expected_crc: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
-    })
+    }
+}
+
+/// Read a per-block frame header from `reader`. Does NOT read the payload —
+/// caller pulls `block_len` bytes after this returns.
+pub fn read_block_frame_header<R: std::io::Read>(reader: &mut R) -> Result<BlockFrameHeader> {
+    let mut buf = [0u8; BLOCK_FRAME_HEADER_LEN];
+    reader.read_exact(&mut buf)?;
+    Ok(decode_block_frame_header(&buf))
 }
 
 /// Compute the per-block-frame CRC32 over `record_count || payload`.
@@ -724,11 +899,96 @@ pub(crate) fn compute_block_frame_crc(record_count: u32, payload: &[u8]) -> u32 
 /// block layer with a clear diagnostic rather than silently producing
 /// wrong output. This must match what `verify_block_frame_crc` reads on
 /// decode.
-pub fn write_block_frame_header(out: &mut Vec<u8>, block_len: u32, record_count: u32, payload: &[u8]) {
+pub fn write_block_frame_header(
+    out: &mut Vec<u8>,
+    block_len: u32,
+    record_count: u32,
+    payload: &[u8],
+) {
     let checksum = compute_block_frame_crc(record_count, payload);
     out.extend_from_slice(&block_len.to_le_bytes());
     out.extend_from_slice(&record_count.to_le_bytes());
     out.extend_from_slice(&checksum.to_le_bytes());
+}
+
+/// One parsed v5 block frame, sliced out of a buffer. Together with
+/// [`BlockFrameHeader`] this is the only representation of the 12-byte header,
+/// and `decode_block_frame_header` is the only place its field offsets appear.
+///
+/// Layout: `[block_len: u32][record_count: u32][crc32: u32][payload]`, all LE.
+///
+/// `block_len` is the header field as stored; it always equals `payload.len()`,
+/// because both parsers slice the payload out of the buffer using it. Stream
+/// walkers need it to apply a per-block size cap before copying the payload,
+/// which is why it is carried rather than left implicit.
+#[derive(Debug)]
+pub(crate) struct BlockFrame<'a> {
+    pub block_len: usize,
+    pub record_count: u32,
+    pub crc: u32,
+    pub payload: &'a [u8],
+}
+
+/// Parse one frame from the FRONT of `bytes`, returning it and everything that
+/// follows it. The block-STREAM form: use it when more frames may follow, as in
+/// `streams::decode_block_payloads`.
+///
+/// Rejects a buffer too short to hold the header (< 12 bytes), and a `block_len`
+/// larger than the bytes that actually follow the header.
+///
+/// A 12-byte frame — `block_len == 0`, empty payload — is **valid** and is
+/// accepted. Reference emits exactly that for a chunk with no edits. Do NOT add
+/// a "reject degenerate frames" rule here: the `ChunkDecodedSizes` requirement
+/// that a table which is present carries at least one ROW is payload semantics
+/// and belongs to the size-table reader, which is where the concept "row" exists.
+///
+/// The bound is computed as `block_len > rest.len()`, never as `12 + block_len`:
+/// `block_len` is attacker-controlled, and an unchecked add is the length-field
+/// bug class this repo has already shipped and fixed twice.
+///
+/// Does NOT check the CRC. Callers that want it call `verify_block_frame_crc`,
+/// because some callers (the layout reader) verify it and some (a pure size
+/// probe) do not.
+pub(crate) fn parse_block_frame_prefix(bytes: &[u8]) -> Result<(BlockFrame<'_>, &[u8])> {
+    if bytes.len() < BLOCK_FRAME_HEADER_LEN {
+        anyhow::bail!(
+            "block frame is {} bytes: too short for the {BLOCK_FRAME_HEADER_LEN}-byte header",
+            bytes.len()
+        );
+    }
+    let hdr = decode_block_frame_header(bytes[..BLOCK_FRAME_HEADER_LEN].try_into().unwrap());
+    let block_len = hdr.block_len as usize;
+    let record_count = hdr.record_count;
+    let crc = hdr.expected_crc;
+    let rest = &bytes[BLOCK_FRAME_HEADER_LEN..];
+    if block_len > rest.len() {
+        anyhow::bail!(
+            "block frame: block_len field {block_len} != actual payload bytes {} \
+             (the header is not followed by that many bytes)",
+            rest.len()
+        );
+    }
+    let (payload, tail) = rest.split_at(block_len);
+    Ok((BlockFrame { block_len, record_count, crc, payload }, tail))
+}
+
+/// Parse a buffer that holds EXACTLY one frame: the whole-slice form. Errors if
+/// any bytes remain after the frame, so `payload.len()` IS `block_len` and the
+/// buffer is fully consumed.
+///
+/// Defined in terms of [`parse_block_frame_prefix`] so the 12-byte header layout
+/// is written down exactly once.
+pub(crate) fn parse_block_frame(bytes: &[u8]) -> Result<BlockFrame<'_>> {
+    let (frame, tail) = parse_block_frame_prefix(bytes)?;
+    if !tail.is_empty() {
+        anyhow::bail!(
+            "block frame: block_len field {} != actual payload bytes {}",
+            frame.block_len,
+            // `block_len <= rest.len()` holds here, so this cannot overflow.
+            frame.block_len + tail.len()
+        );
+    }
+    Ok(frame)
 }
 
 /// Verify a block frame's CRC32. Returns Err with a descriptive message on
@@ -1163,5 +1423,174 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, raw);
+    }
+
+    /// `decompress_parallel_max` judges framing by the same rule as
+    /// `parse_block_frame_prefix`: a stream of N empty frames (`block_len == 0`,
+    /// 12 bytes each, valid CRC) is well-FRAMED, so the up-front block-count bound
+    /// must not reject it. What the codec then makes of an empty payload is a
+    /// codec answer about that block, not a framing verdict, and it must be
+    /// reported as such (or succeed) — never as "num_blocks exceeds remaining
+    /// payload", the wording of a bound that assumed a byte of payload per block.
+    #[test]
+    fn decompress_parallel_max_frames_empty_blocks_by_the_shared_rule() {
+        for n in [1u32, 3] {
+            let mut data = Vec::new();
+            data.extend_from_slice(&n.to_le_bytes());
+            for _ in 0..n {
+                super::write_block_frame_header(&mut data, 0, 0, &[]);
+            }
+            assert_eq!(data.len(), 4 + 12 * n as usize);
+            match super::decompress_parallel_max(&data, 1 << 20) {
+                Ok(out) => assert!(out.is_empty(), "n={n}: empty blocks decode to nothing"),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    assert!(
+                        !msg.contains("exceeds remaining payload"),
+                        "n={n}: an all-empty stream is well-framed; got the count bound: {msg}"
+                    );
+                    assert!(
+                        msg.contains("BSC block 0"),
+                        "n={n}: a codec refusal must name the block; got: {msg}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The DoS bound survives the migration: a block count that cannot fit even
+    /// bare 12-byte headers into the bytes present is still rejected up front,
+    /// before any per-block allocation.
+    #[test]
+    fn decompress_parallel_max_still_bounds_the_block_count_by_the_header_size() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&u32::MAX.to_le_bytes());
+        data.extend_from_slice(&[0u8; 24]); // room for exactly two headers
+        let err = super::decompress_parallel_max(&data, 1 << 20).expect_err("must reject");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("exceeds remaining payload"), "got: {msg}");
+    }
+
+    #[test]
+    fn parse_block_frame_rejects_a_frame_too_short_for_its_header() {
+        for len in [0usize, 1, 11] {
+            let bytes = vec![0u8; len];
+            let err = super::parse_block_frame(&bytes)
+                .expect_err(&format!("{len} bytes cannot hold a 12-byte header"));
+            let msg = format!("{err:#}");
+            assert!(msg.contains("12"), "message must name the header size: {msg}");
+        }
+    }
+
+    /// A 12-byte frame is VALID: `block_len == 0`, empty payload.
+    ///
+    /// Reference emits exactly this for a chunk with no edits (EditPos/EditBase).
+    /// Rejecting it here — generalising the ChunkDecodedSizes "at least one row"
+    /// rule from dbdef2c into the frame parser — would reject valid archives.
+    /// The row rule is payload SEMANTICS and belongs to the size-table reader.
+    #[test]
+    fn parse_block_frame_accepts_an_empty_frame() {
+        let mut bytes = Vec::new();
+        super::write_block_frame_header(&mut bytes, 0, 0, &[]);
+        assert_eq!(bytes.len(), 12, "an empty frame is exactly the header");
+        let f = super::parse_block_frame(&bytes).expect("an empty frame is valid framing");
+        assert_eq!(f.block_len, 0);
+        assert_eq!(f.record_count, 0);
+        assert!(f.payload.is_empty());
+        super::verify_block_frame_crc(f.crc, f.record_count, f.payload)
+            .expect("an empty frame's CRC is computable and correct");
+    }
+
+    #[test]
+    fn parse_block_frame_rejects_block_len_disagreeing_with_the_payload() {
+        let payload = b"hello world";
+        let mut bytes = Vec::new();
+        // Declare 99 bytes but supply 11.
+        super::write_block_frame_header(&mut bytes, 99, 3, payload);
+        bytes.extend_from_slice(payload);
+        let err = super::parse_block_frame(&bytes).expect_err("block_len must match the payload");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("99"), "message must name the declared length: {msg}");
+        assert!(msg.contains("11"), "message must name the actual length: {msg}");
+    }
+
+    #[test]
+    fn parse_block_frame_round_trips_a_well_formed_frame() {
+        let payload = b"some compressed bytes";
+        let mut bytes = Vec::new();
+        super::write_block_frame_header(&mut bytes, payload.len() as u32, 42, payload);
+        bytes.extend_from_slice(payload);
+        let f = super::parse_block_frame(&bytes).expect("well-formed");
+        assert_eq!(f.record_count, 42);
+        assert_eq!(f.block_len, payload.len());
+        assert_eq!(f.payload, payload);
+        super::verify_block_frame_crc(f.crc, f.record_count, f.payload).expect("CRC");
+    }
+
+    /// The stream form walks frame-by-frame and hands back the remainder, which is
+    /// what lets `streams::decode_block_payloads` use the shared parser instead of
+    /// decoding the 12-byte header itself.
+    #[test]
+    fn parse_block_frame_prefix_walks_a_multi_frame_stream() {
+        let a = b"first block bytes";
+        let b = b"second";
+        let mut bytes = Vec::new();
+        super::write_block_frame_header(&mut bytes, a.len() as u32, 7, a);
+        bytes.extend_from_slice(a);
+        super::write_block_frame_header(&mut bytes, b.len() as u32, 9, b);
+        bytes.extend_from_slice(b);
+
+        let (f1, rest) = super::parse_block_frame_prefix(&bytes).expect("frame 1");
+        assert_eq!(f1.record_count, 7);
+        assert_eq!(f1.block_len, a.len());
+        assert_eq!(f1.payload, a);
+        super::verify_block_frame_crc(f1.crc, f1.record_count, f1.payload).expect("CRC 1");
+
+        let (f2, tail) = super::parse_block_frame_prefix(rest).expect("frame 2");
+        assert_eq!(f2.record_count, 9);
+        assert_eq!(f2.block_len, b.len());
+        assert_eq!(f2.payload, b);
+        super::verify_block_frame_crc(f2.crc, f2.record_count, f2.payload).expect("CRC 2");
+        assert!(tail.is_empty(), "the stream is exactly two frames");
+
+        // The whole-slice form refuses the same buffer: it holds TWO frames.
+        let err = super::parse_block_frame(&bytes).expect_err("two frames is not one frame");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("actual payload bytes"), "unexpected: {msg}");
+    }
+
+    /// The empty frame reference emits for a zero-edit chunk must survive the
+    /// stream form too — that is the form the reference edit streams travel.
+    #[test]
+    fn parse_block_frame_prefix_accepts_an_empty_frame() {
+        let mut bytes = Vec::new();
+        super::write_block_frame_header(&mut bytes, 0, 0, &[]);
+        let trailer = b"a following frame's bytes would start here";
+        bytes.extend_from_slice(trailer);
+        let (f, rest) = super::parse_block_frame_prefix(&bytes).expect("an empty frame is valid");
+        assert_eq!(f.block_len, 0);
+        assert_eq!(f.record_count, 0);
+        assert!(f.payload.is_empty());
+        assert_eq!(rest, trailer, "an empty frame consumes exactly its 12 header bytes");
+        super::verify_block_frame_crc(f.crc, f.record_count, f.payload)
+            .expect("an empty frame's CRC is computable and correct");
+    }
+
+    /// `block_len` is attacker-controlled. A near-`u32::MAX` value on a short
+    /// buffer must return Err, not panic and not wrap: the bound is computed
+    /// against the REMAINING bytes, never as `12 + block_len`.
+    #[test]
+    fn parse_block_frame_prefix_rejects_block_len_beyond_the_buffer_without_overflow() {
+        for declared in [u32::MAX, u32::MAX - 11, 0x8000_0000u32, 13] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&declared.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(b"xyz"); // only 3 payload bytes follow
+            let err = super::parse_block_frame_prefix(&bytes)
+                .expect_err(&format!("block_len {declared} exceeds the 3 bytes present"));
+            let msg = format!("{err:#}");
+            assert!(msg.contains('3'), "message must name the bytes present: {msg}");
+        }
     }
 }

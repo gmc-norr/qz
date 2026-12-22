@@ -1,10 +1,15 @@
+pub mod crc_combine;
 pub mod bsc;
 mod columnar;
 pub mod dna_utils;
 pub mod fqzcomp;
+/// Optional runtime-loaded GPU BWT backend (default build only; see the module docs).
+#[cfg(not(feature = "cuda"))]
+pub(crate) mod gpu_plugin;
 mod header_token;
 mod quality;
 pub(crate) mod chunk_directory;
+pub mod archive_kind;
 pub(crate) mod codec_ids;
 mod codecs;
 mod compress_impl;
@@ -49,6 +54,27 @@ pub(crate) const FLAG_CONST_LENGTHS: u8 = 0x02;
 /// bit2: input was FASTA (no quality, '>' headers), so the decoder emits FASTA
 /// (`>id\nseq\n`) rather than FASTQ.
 pub(crate) const FLAG_FASTA: u8 = 0x04;
+/// bit3: the input used CRLF line endings, so the decoder re-emits `\r\n` after
+/// every line instead of `\n`. Without it a CRLF FASTQ came back normalized to LF,
+/// which contradicts the byte-identical round-trip the README promises. A file that
+/// MIXES terminators is refused at parse time (`io::fastq`), because one flag cannot
+/// describe it and picking one would silently rewrite the rest.
+pub(crate) const FLAG_CRLF: u8 = 0x08;
+/// bit4: the input's `+` separator lines repeat the record id verbatim (the canonical
+/// SRA form), so the decoder re-emits `+<id>` instead of a bare `+`. Without it such a
+/// file decoded with the comment dropped — not byte-identical, and invisible to deep
+/// verify, whose CRC is taken over the RECONSTRUCTED bytes. A file that MIXES the two
+/// forms, or whose `+` line is neither, is refused at parse time (`io::fastq`).
+pub(crate) const FLAG_PLUS_REPEATS_ID: u8 = 0x10;
+/// bit5: the stored record headers carry FASTQ's '@' and the decoder must swap it for
+/// '>'. Set only when the archive is FASTA-on-output because quality was dropped from
+/// FASTQ input (`--no-quality` / `--to-fasta`), NOT when the input was itself FASTA.
+///
+/// Without it, `FLAG_FASTA` meant both facts at once and the decoder had to swap
+/// unconditionally — which rewrote the first byte of any FASTA header that did not
+/// already begin '>' (`Xr` in, `>r` out, both commands exiting 0, and length-preserving
+/// so no size check could see it).
+pub(crate) const FLAG_HEADERS_ARE_FASTQ: u8 = 0x20;
 
 /// Byte offsets of every field in the fixed v5 archive body, measured from the
 /// start of the body (i.e. after the 8-byte [`V2_PREFIX_SIZE`] prefix). This is
@@ -63,8 +89,32 @@ pub(crate) mod hdr_off {
     pub const QUALITY_COMPRESSOR: usize = 3;
     pub const SEQUENCE_COMPRESSOR: usize = 4;
     pub const HEADER_COMPRESSOR: usize = 5;
-    // Body bytes 6–11 are reserved padding (legacy quality-model/delta/dict,
-    // template-prefix-len, has-comment — all removed). Always zero; never read.
+    /// CRC32 (LE) over the whole front header with these four bytes zeroed.
+    ///
+    /// Body bytes 6-9 were reserved padding (legacy quality-model/delta/dict
+    /// metadata, removed) and are reused here. Every block frame and the footer
+    /// already carried a CRC32; the front header did not, so a single flipped bit
+    /// in it silently changed decode semantics with nothing to detect it —
+    /// clearing `FLAG_FASTA` made `decompress` drop every quality line and exit 0
+    /// while both `verify` modes still reported OK.
+    pub const HEADER_CRC: usize = 6;
+    // Body bytes 10-11 remain reserved padding. Always zero; never read.
+}
+
+/// Byte range of the header CRC32 inside the serialized front header.
+pub(crate) const HDR_CRC_RANGE: std::ops::Range<usize> =
+    V2_PREFIX_SIZE + hdr_off::HEADER_CRC..V2_PREFIX_SIZE + hdr_off::HEADER_CRC + 4;
+
+/// CRC32 of a serialized front header, computed with the CRC field itself zeroed.
+/// Shared by the writer and the parser so the two can never disagree.
+pub(crate) fn fixed_header_crc32(header: &[u8]) -> u32 {
+    use flate2::Crc;
+    let mut c = Crc::new();
+    // Everything before the CRC field, then zeros in its place, then the rest.
+    c.update(&header[..HDR_CRC_RANGE.start]);
+    c.update(&[0u8; 4]);
+    c.update(&header[HDR_CRC_RANGE.end..]);
+    c.sum()
 }
 /// I/O buffer size for reading archive files during decompression
 const IO_BUFFER_SIZE: usize = 8 * 1024 * 1024; // 8 MB
@@ -137,6 +187,17 @@ pub(crate) fn code_to_binning(code: u8) -> Result<QualityBinning> {
     }
 }
 
+/// Whether any record in `chunk` carries a zero-length quality string.
+///
+/// fqzcomp cannot encode one (htscodecs rejects `len <= 0`), so `Auto` must see this
+/// before it commits to a codec. Shared by every front-end that resolves the codec
+/// from a materialized first chunk.
+pub(crate) fn chunk_has_empty_quality(chunk: &[crate::io::FastqRecord]) -> bool {
+    chunk
+        .iter()
+        .any(|r| r.quality.as_ref().is_some_and(|q| q.is_empty()))
+}
+
 /// Resolve `Auto` to a concrete quality compressor based on input characteristics.
 /// Non-Auto values are returned unchanged.
 pub(crate) fn resolve_quality_compressor(
@@ -145,9 +206,18 @@ pub(crate) fn resolve_quality_compressor(
     quality_mode: QualityMode,
     no_quality: bool,
     modeling_or_delta: bool,
+    has_empty_quality: bool,
 ) -> QualityCompressor {
     if requested != QualityCompressor::Auto {
         return requested;
+    }
+    // htscodecs' fqz encoder rejects any record with len <= 0, and a valid FASTQ may
+    // contain an empty read. Auto used to pick fqzcomp from the RECORD COUNT alone,
+    // so one empty read failed the whole compress AFTER the codec was committed —
+    // and the error's only remedy was an undocumented `--config` key. Auto must not
+    // choose a codec that cannot encode the data it was shown.
+    if has_empty_quality {
+        return QualityCompressor::Bsc;
     }
     // Context-modeled fqzcomp only helps for lossless quality with enough reads
     // to amortize its model.
@@ -172,6 +242,196 @@ pub(crate) fn resolve_quality_compressor(
 mod streaming_equiv_tests;
 
 #[cfg(test)]
+mod fixed_header_integrity_tests {
+    use super::*;
+
+    fn sample_header(const_lengths: bool) -> FixedHeader {
+        FixedHeader {
+            encoding_type: 0,
+            flags: if const_lengths { FLAG_CONST_LENGTHS } else { 0 },
+            archive_type: 1,
+            quality_binning_code: 0,
+            quality_compressor_code: 3,
+            sequence_compressor_code: 1,
+            header_compressor_code: 1,
+            const_seq_len: if const_lengths { 151 } else { 0 },
+            const_qual_len: if const_lengths { 151 } else { 0 },
+        }
+    }
+
+    fn serialize(h: &FixedHeader) -> Vec<u8> {
+        let mut buf = Vec::new();
+        h.write_v5(&mut buf).unwrap();
+        buf
+    }
+
+    /// A header this crate wrote must parse back to the same fields.
+    #[test]
+    fn round_trips_through_write_and_parse() {
+        for const_lengths in [false, true] {
+            let h = sample_header(const_lengths);
+            let parsed = FixedHeader::parse_v5(&serialize(&h)).expect("own header must parse");
+            assert_eq!(parsed.encoding_type, h.encoding_type);
+            assert_eq!(parsed.flags, h.flags);
+            assert_eq!(parsed.archive_type, h.archive_type);
+            assert_eq!(parsed.quality_binning_code, h.quality_binning_code);
+            assert_eq!(parsed.quality_compressor_code, h.quality_compressor_code);
+            assert_eq!(parsed.sequence_compressor_code, h.sequence_compressor_code);
+            assert_eq!(parsed.header_compressor_code, h.header_compressor_code);
+            assert_eq!(parsed.const_seq_len, h.const_seq_len);
+            assert_eq!(parsed.const_qual_len, h.const_qual_len);
+        }
+    }
+
+    /// EVERY single-bit flip anywhere in the front header must be rejected.
+    ///
+    /// Block frames and the footer each carry a CRC32, but the front header carried
+    /// none, so a one-bit flip in it silently changed decode semantics: flipping
+    /// `FLAG_FASTA` made `decompress` emit records with no quality line and exit 0,
+    /// and both `verify` modes still reported OK. The codec/binning code bytes and
+    /// the const-length tail were equally unprotected.
+    #[test]
+    fn every_single_bit_flip_is_rejected() {
+        for const_lengths in [false, true] {
+            let good = serialize(&sample_header(const_lengths));
+            for byte in 0..good.len() {
+                for bit in 0..8 {
+                    let mut bad = good.clone();
+                    bad[byte] ^= 1 << bit;
+                    assert!(
+                        FixedHeader::parse_v5(&bad).is_err(),
+                        "flipping bit {bit} of header byte {byte} (const_lengths={const_lengths}) \
+                         was accepted; the front header is not integrity-checked"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Truncating the header must be an error, never a silent partial parse.
+    #[test]
+    fn truncated_header_is_rejected() {
+        let good = serialize(&sample_header(true));
+        for len in 0..good.len() {
+            assert!(
+                FixedHeader::parse_v5(&good[..len]).is_err(),
+                "a {len}-byte prefix of a {}-byte header must not parse",
+                good.len()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod quality_binning_tests {
+    use super::*;
+
+    /// Run a quality string through the REAL archive pipeline: `encode_record`'s
+    /// `pack_qualities` with the mode's binning, then the header's binning byte code,
+    /// then the decoder's `code_to_binning` + `unpack_qualities`. Going through the
+    /// byte code matters — it is what the decoder actually has, so any binning
+    /// parameter the code cannot carry shows up here as an encode/decode asymmetry.
+    fn round_trip_through_archive(mode: QualityMode, quals: &[u8]) -> Vec<u8> {
+        let enc_binning = quality_mode_to_binning(mode);
+        let packed = columnar::pack_qualities(quals, enc_binning).unwrap();
+        let dec_binning = code_to_binning(binning_to_code(enc_binning)).unwrap();
+        columnar::unpack_qualities(&packed, quals.len(), dec_binning)
+    }
+
+    /// The Illumina 8-level representative Phred value for an input Phred, as
+    /// defined by `QualityBinning::Illumina8`'s encode/decode pair in
+    /// `columnar.rs` — the ONE binning table in the codebase.
+    fn expected_illumina8(phred: u8) -> u8 {
+        match phred {
+            0..=9 => 6,
+            10..=19 => 15,
+            20..=24 => 22,
+            25..=29 => 27,
+            30..=34 => 33,
+            35..=39 => 37,
+            _ => 40,
+        }
+    }
+
+    /// `-q illumina-bin` must bin exactly ONCE. A second quantization step applied
+    /// before `pack_qualities` (this module used to carry a drifted duplicate
+    /// Illumina table) makes the packer bin an already-binned value, so every score
+    /// lands below its true Illumina bin (Q40 stored as Q27, Q30-39 as Q22).
+    #[test]
+    fn illumina_bin_mode_bins_exactly_once() {
+        let quals: Vec<u8> = (0u8..=41).map(|p| 33 + p).collect();
+        let out = round_trip_through_archive(QualityMode::IlluminaBin, &quals);
+        for (phred, &got) in (0u8..=41).zip(out.iter()) {
+            assert_eq!(
+                got,
+                33 + expected_illumina8(phred),
+                "phred {phred} binned to {} (expected Illumina8 bin {})",
+                got.saturating_sub(33),
+                expected_illumina8(phred),
+            );
+        }
+    }
+
+    /// Lossless mode must be a byte-exact identity through the same pipeline.
+    #[test]
+    fn lossless_mode_is_identity() {
+        let quals: Vec<u8> = (33u8..=126).collect();
+        assert_eq!(round_trip_through_archive(QualityMode::Lossless, &quals), quals);
+    }
+
+    /// Every lossy mode must be IDEMPOTENT: re-binning an already-binned value must
+    /// return that same value. A mode that fails this is binning twice somewhere.
+    #[test]
+    fn lossy_modes_are_idempotent() {
+        for mode in [
+            QualityMode::IlluminaBin,
+            QualityMode::Illumina4,
+            QualityMode::Binary,
+            QualityMode::Discard,
+        ] {
+            let quals: Vec<u8> = (33u8..=126).collect();
+            let once = round_trip_through_archive(mode, &quals);
+            let twice = round_trip_through_archive(mode, &once);
+            assert_eq!(once, twice, "{mode:?} is not idempotent: binning is applied twice");
+        }
+    }
+
+    /// Every mode must emit bytes that are legal Phred+33 FASTQ quality characters.
+    /// `Discard` used to pack through `Binary { threshold: 255 }`, whose decode
+    /// produced Phred 127 -> ASCII 160, i.e. invalid FASTQ.
+    #[test]
+    fn every_mode_emits_printable_phred33() {
+        for mode in [
+            QualityMode::Lossless,
+            QualityMode::IlluminaBin,
+            QualityMode::Illumina4,
+            QualityMode::Binary,
+            QualityMode::Discard,
+        ] {
+            let quals: Vec<u8> = (33u8..=126).collect();
+            let out = round_trip_through_archive(mode, &quals);
+            assert!(
+                out.iter().all(|&b| (33..=126).contains(&b)),
+                "{mode:?} produced non-printable quality bytes: {:?}",
+                out.iter().find(|&&b| !(33..=126).contains(&b)),
+            );
+        }
+    }
+
+    /// `Discard` must collapse every score to one constant character.
+    #[test]
+    fn discard_mode_collapses_to_one_constant() {
+        let quals: Vec<u8> = (33u8..=126).collect();
+        let out = round_trip_through_archive(QualityMode::Discard, &quals);
+        assert!(
+            out.iter().all(|&b| b == out[0]),
+            "discard must collapse every quality to one value, got {:?}",
+            &out[..8]
+        );
+    }
+}
+
+#[cfg(test)]
 mod resolve_quality_compressor_tests {
     use super::*;
 
@@ -182,7 +442,7 @@ mod resolve_quality_compressor_tests {
         // A non-Auto request is honored verbatim regardless of the other inputs.
         for req in [QualityCompressor::Bsc, QualityCompressor::Fqzcomp] {
             assert_eq!(
-                resolve_quality_compressor(req, SCALE, QualityMode::Lossless, false, false),
+                resolve_quality_compressor(req, SCALE, QualityMode::Lossless, false, false, false),
                 req
             );
         }
@@ -197,6 +457,7 @@ mod resolve_quality_compressor_tests {
                 QualityCompressor::Auto,
                 SCALE,
                 QualityMode::Lossless,
+                false,
                 false,
                 false,
             ),
@@ -215,6 +476,7 @@ mod resolve_quality_compressor_tests {
                 QualityMode::Lossless,
                 false,
                 true, // modeling_or_delta
+                false,
             ),
             QualityCompressor::Bsc
         );
@@ -230,6 +492,7 @@ mod resolve_quality_compressor_tests {
                 QualityMode::Lossless,
                 false,
                 false,
+                false,
             ),
             QualityCompressor::Bsc
         );
@@ -241,6 +504,21 @@ mod resolve_quality_compressor_tests {
                 QualityMode::Lossless,
                 true,
                 false,
+                false,
+            ),
+            QualityCompressor::Bsc
+        );
+        // A zero-length quality anywhere in the sampled chunk → BSC, because fqzcomp
+        // cannot encode one. This is the gate that used to be missing: Auto picked
+        // fqzcomp from the record count alone and the encode then failed outright.
+        assert_eq!(
+            resolve_quality_compressor(
+                QualityCompressor::Auto,
+                SCALE,
+                QualityMode::Lossless,
+                false,
+                false,
+                true, // has_empty_quality
             ),
             QualityCompressor::Bsc
         );
@@ -373,7 +651,6 @@ fn read_chunk_records<R: std::io::BufRead>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn frame_record(
     record: &crate::io::FastqRecord,
-    quality_mode: QualityMode,
     quality_binning: QualityBinning,
     no_quality: bool,
     sequence_hints: bool,
@@ -386,28 +663,28 @@ pub(crate) fn frame_record(
     qual_stream: &mut Vec<u8>,
     rc_flags: &mut Vec<u8>,
 ) -> Result<()> {
-    const PER_RECORD_MAX_BYTES: usize = codecs::PER_RECORD_MAX_BYTES;
-    if record.id.len() > PER_RECORD_MAX_BYTES {
+    use crate::limits::FASTQ_RECORD_MAX_BYTES;
+    if record.id.len() > FASTQ_RECORD_MAX_BYTES {
         anyhow::bail!(
             "FASTQ record header is {} bytes, exceeds {}-byte per-record cap for bounded streaming",
             record.id.len(),
-            PER_RECORD_MAX_BYTES
+            FASTQ_RECORD_MAX_BYTES
         );
     }
-    if record.sequence.len() > PER_RECORD_MAX_BYTES {
+    if record.sequence.len() > FASTQ_RECORD_MAX_BYTES {
         anyhow::bail!(
             "FASTQ record sequence is {} bytes, exceeds {}-byte per-record cap for bounded streaming",
             record.sequence.len(),
-            PER_RECORD_MAX_BYTES
+            FASTQ_RECORD_MAX_BYTES
         );
     }
     if let Some(ref qual) = record.quality
-        && qual.len() > PER_RECORD_MAX_BYTES
+        && qual.len() > FASTQ_RECORD_MAX_BYTES
     {
         anyhow::bail!(
             "FASTQ record quality is {} bytes, exceeds {}-byte per-record cap for bounded streaming",
             qual.len(),
-            PER_RECORD_MAX_BYTES
+            FASTQ_RECORD_MAX_BYTES
         );
     }
 
@@ -431,11 +708,13 @@ pub(crate) fn frame_record(
     }
 
     if !no_quality && let Some(ref qual) = record.quality {
-        let quantized = quality::quantize_quality(qual, quality_mode);
+        // `quality_binning` (from `quality_mode_to_binning`) is the ONE place the
+        // quality mode is applied — see the `quality` module docs. Do not add a
+        // second quantization step here; two tables drift and bin twice.
         if const_qual_len == 0 {
-            write_varint(qual_stream, quantized.len())?;
+            write_varint(qual_stream, qual.len())?;
         }
-        let packed = columnar::pack_qualities(&quantized, quality_binning)?;
+        let packed = columnar::pack_qualities(qual, quality_binning)?;
         qual_stream.extend_from_slice(&packed);
     }
     Ok(())
@@ -473,10 +752,6 @@ fn detect_const_lengths(records: &[crate::io::FastqRecord], no_quality: bool) ->
     };
     (const_seq_len, const_qual_len)
 }
-
-/// Per-block prefix size in the qz archive v4 wire format:
-/// 4-byte length + 4-byte record_count + 4-byte CRC32 = 12 bytes.
-pub(crate) const BLOCK_PREFIX_SIZE: usize = 12;
 
 /// The v5 fixed front header (v2 prefix + 12-byte body + optional 8-byte
 /// const-length tail) — the header shape every chunk-major compress path emits
@@ -519,6 +794,26 @@ impl FixedHeader {
     pub fn has_const_lengths(&self) -> bool {
         self.flags & FLAG_CONST_LENGTHS != 0
     }
+    /// The incidental text formatting the decoder must reproduce. Every bit defaults
+    /// to the pre-flag behaviour, so an archive written before these flags existed
+    /// still decodes exactly as it did.
+    pub fn text_layout(&self) -> crate::io::TextLayout {
+        crate::io::TextLayout {
+            line_ending: if self.flags & FLAG_CRLF != 0 {
+                crate::io::LineEnding::Crlf
+            } else {
+                crate::io::LineEnding::Lf
+            },
+            plus_line: if self.flags & FLAG_PLUS_REPEATS_ID != 0 {
+                crate::io::PlusLine::RepeatsId
+            } else {
+                crate::io::PlusLine::Bare
+            },
+            // Not a header fact — the decode plan stamps it from the v5 footer.
+            fasta_wrap: 0,
+            headers_are_fastq: self.flags & FLAG_HEADERS_ARE_FASTQ != 0,
+        }
+    }
     /// Whether the encoding type carries per-record sequence hints (derived from
     /// `encoding_type`). Unknown codes map to `false`.
     pub fn has_sequence_hints(&self) -> bool {
@@ -540,24 +835,30 @@ impl FixedHeader {
     /// Omits num_reads and the four stream lengths (they live in the footer).
     pub fn write_v5(&self, out: &mut impl std::io::Write) -> Result<usize> {
         let header_size = self.v5_byte_len();
-        out.write_all(&ARCHIVE_MAGIC)?;
-        out.write_all(&[ARCHIVE_VERSION_CHUNK_MAJOR, self.archive_type])?;
-        out.write_all(&(header_size as u32).to_le_bytes())?;
+        let mut buf = Vec::with_capacity(header_size);
+        buf.extend_from_slice(&ARCHIVE_MAGIC);
+        buf.extend_from_slice(&[ARCHIVE_VERSION_CHUNK_MAJOR, self.archive_type]);
+        buf.extend_from_slice(&(header_size as u32).to_le_bytes());
 
-        out.write_all(&[self.encoding_type])?;
-        out.write_all(&[self.flags])?;
-        out.write_all(&[self.quality_binning_code])?;
-        out.write_all(&[self.quality_compressor_code])?;
-        out.write_all(&[self.sequence_compressor_code])?;
-        out.write_all(&[self.header_compressor_code])?;
-        // Reserved body bytes 6–11 (legacy quality-model/delta/dict/template/comment
-        // metadata, removed): always zero. Kept for the fixed 12-byte body layout.
-        out.write_all(&[0u8; 6])?;
+        buf.push(self.encoding_type);
+        buf.push(self.flags);
+        buf.push(self.quality_binning_code);
+        buf.push(self.quality_compressor_code);
+        buf.push(self.sequence_compressor_code);
+        buf.push(self.header_compressor_code);
+        // Body bytes 6-9 hold the header CRC32 (stamped below); 10-11 stay reserved
+        // zero. Kept at 12 bytes for the fixed body layout.
+        buf.extend_from_slice(&[0u8; 6]);
 
         if self.has_const_lengths() {
-            out.write_all(&self.const_seq_len.to_le_bytes())?;
-            out.write_all(&self.const_qual_len.to_le_bytes())?;
+            buf.extend_from_slice(&self.const_seq_len.to_le_bytes());
+            buf.extend_from_slice(&self.const_qual_len.to_le_bytes());
         }
+        debug_assert_eq!(buf.len(), header_size);
+
+        let crc = fixed_header_crc32(&buf);
+        buf[HDR_CRC_RANGE].copy_from_slice(&crc.to_le_bytes());
+        out.write_all(&buf)?;
         Ok(header_size)
     }
 
@@ -576,9 +877,9 @@ impl FixedHeader {
             );
         }
         let archive_type = data[3];
-        if archive_type > 4 {
+        if archive_type > 5 {
             anyhow::bail!(
-                "parse_v5: unknown archive_type {archive_type} (valid: 0=single-end, 1=paired, 2=reference, 3=cluster-reorder, 4=single-end-reference)"
+                "parse_v5: unknown archive_type {archive_type} (valid: 0=single-end, 1=paired, 2=reference, 3=cluster-reorder, 4=single-end-reference, 5=paired-cluster-reorder)"
             );
         }
         let stored_header_size = read_le_u32(data, 4)? as usize;
@@ -589,7 +890,8 @@ impl FixedHeader {
         let flags = data[b + hdr_off::FLAGS];
         // Forward-safety: v5 single-end/ultra only ever sets const-lengths/fasta.
         // Reject FLAG_ARITHMETIC (v5 carries no read-length table) and any unknown bit.
-        const KNOWN_V5_FLAGS: u8 = FLAG_CONST_LENGTHS | FLAG_FASTA;
+        const KNOWN_V5_FLAGS: u8 =
+            FLAG_CONST_LENGTHS | FLAG_FASTA | FLAG_CRLF | FLAG_PLUS_REPEATS_ID | FLAG_HEADERS_ARE_FASTQ;
         if flags & !KNOWN_V5_FLAGS != 0 {
             anyhow::bail!(
                 "v5 header: unsupported flag bits 0x{:02x}",
@@ -607,6 +909,20 @@ impl FixedHeader {
             anyhow::bail!(
                 "v5 header truncated: need {expected_size} bytes, have {}",
                 data.len()
+            );
+        }
+        // Integrity: the front header decides how every later byte is interpreted
+        // (quality present or not, block-size cap, per-record framing, codecs), so a
+        // flipped bit here is silent wrong output rather than a decode failure. Only
+        // the exact `expected_size` prefix is covered — `data` is usually a 64-byte
+        // read-ahead buffer whose tail is archive payload.
+        let header_bytes = &data[..expected_size];
+        let stored_crc = read_le_u32(header_bytes, HDR_CRC_RANGE.start)?;
+        let actual_crc = fixed_header_crc32(header_bytes);
+        if stored_crc != actual_crc {
+            anyhow::bail!(
+                "v5 header CRC32 mismatch (stored {stored_crc:#010x}, computed {actual_crc:#010x}) \
+                 — the archive header is corrupt or was modified"
             );
         }
         let (const_seq_len, const_qual_len) = if has_const {
@@ -642,9 +958,54 @@ pub(crate) fn read_archive_version(data: &[u8]) -> Result<u8> {
     Ok(data[2])
 }
 
+/// The error for an archive whose version byte this build cannot read.
+///
+/// OLDER and NEWER are different problems with opposite remedies, and reporting
+/// both as "v4/legacy … recompress with current qz" told anyone holding a file
+/// from a newer build exactly the wrong thing. Callers that have already read the
+/// version byte pass it here so the message can name it.
+pub(crate) fn unsupported_version_error(found: u8) -> anyhow::Error {
+    if found < ARCHIVE_VERSION_CHUNK_MAJOR {
+        anyhow::anyhow!(
+            "archive version {found} is no longer supported (this build reads v{} \
+             chunk-major archives) — recompress with the current qz",
+            ARCHIVE_VERSION_CHUNK_MAJOR
+        )
+    } else {
+        anyhow::anyhow!(
+            "archive version {found} is newer than this build supports (it reads v{}) \
+             — upgrade qz to read this archive",
+            ARCHIVE_VERSION_CHUNK_MAJOR
+        )
+    }
+}
+
 /// Write the v5 chunk-major front header (no num_reads / stream lengths — those
 /// live in the directory footer). Returns the header byte size. Mirrors
 /// `write_archive_header`'s argument shape minus the length/count fields.
+/// The on-disk v5 footer layout, for tests that inspect archive bytes directly.
+///
+/// Several integration tests hand-parse the footer to reach a directory entry, so they
+/// need the same numbers the writer used. They used to RESTATE them, and that is what let
+/// a two-byte footer change break 43 tests in four different ways: a stale magic fails
+/// loudly, a stale offset fails as a nonsense assertion about unrelated data, and a
+/// hand-built prefix silently goes vacuous. One definition, imported.
+pub mod v5_layout {
+    /// Trailing 8-byte magic that ends every v5 archive.
+    pub const FOOTER_MAGIC: [u8; 8] = super::chunk_directory::FOOTER_MAGIC;
+    /// footer_len(8) + footer_crc32(4) + magic(8).
+    pub const LOCATOR_LEN: usize = super::chunk_directory::LOCATOR_LEN;
+    /// Fixed footer-body prefix before the first directory entry.
+    pub const FOOTER_PREFIX: usize = super::chunk_directory::FOOTER_PREFIX;
+    /// On-disk size of one serialized directory entry.
+    pub const ENTRY_BYTES: usize = super::chunk_directory::ENTRY_BYTES;
+
+    /// Byte offset of directory entry `i`, given the footer body's start offset.
+    pub fn entry_offset(footer_start: usize, i: usize) -> usize {
+        footer_start + FOOTER_PREFIX + i * ENTRY_BYTES
+    }
+}
+
 pub(crate) fn write_v5_archive_header(
     out: &mut impl std::io::Write,
     encoding_type: u8,
@@ -652,9 +1013,11 @@ pub(crate) fn write_v5_archive_header(
     quality_compressor: QualityCompressor,
     header_compressor: HeaderCompressor,
     fasta: bool,
+    headers_are_fastq: bool,
     const_seq_len: usize,
     const_qual_len: usize,
     archive_type: u8,
+    layout: crate::io::TextLayout,
 ) -> Result<usize> {
     // NB: no write-side archive_type guard on purpose — `parse_v5` is the single
     // validation point, and `v5_header_rejects_unknown_archive_type` writes an
@@ -667,6 +1030,24 @@ pub(crate) fn write_v5_archive_header(
     };
     if fasta {
         flags |= FLAG_FASTA;
+    }
+    if headers_are_fastq {
+        flags |= FLAG_HEADERS_ARE_FASTQ;
+    }
+    // `layout.headers_are_fastq` is DECODE-side state: `FixedHeader::text_layout` fills it
+    // from this bit. On the encode side the parameter is authoritative and the field is
+    // ignored — unlike FLAG_CRLF and FLAG_PLUS_REPEATS_ID just below, which are read from
+    // `layout`. Catch the mismatch rather than let a caller set the field, leave the
+    // parameter false, and get a length-preserving wrong archive that no size check sees.
+    debug_assert!(
+        headers_are_fastq || !layout.headers_are_fastq,
+        "layout.headers_are_fastq is ignored on encode — pass the headers_are_fastq parameter instead"
+    );
+    if layout.line_ending == crate::io::LineEnding::Crlf {
+        flags |= FLAG_CRLF;
+    }
+    if layout.plus_line == crate::io::PlusLine::RepeatsId {
+        flags |= FLAG_PLUS_REPEATS_ID;
     }
     let hdr = FixedHeader {
         encoding_type,
@@ -754,6 +1135,60 @@ pub(crate) fn create_new_for_write(path: &std::path::Path) -> std::io::Result<st
         .write(true)
         .create_new(true)
         .open(path)
+}
+
+/// Drop guard for one atomic-output temp file: removes it on drop unless
+/// [`TmpCleanup::disarm`]ed first (the caller is about to rename it into place).
+///
+/// Disarm by flag, never by `std::mem::forget`: forgetting the guard skipped its
+/// destructor and leaked the `PathBuf` on every successful compress, decompress
+/// and merge (found by LeakSanitizer under the fuzz harness). Single-path sibling
+/// of `paired::TmpPair`; every single-file atomic publish in qz-lib uses this one.
+pub(crate) struct TmpCleanup {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+
+impl TmpCleanup {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    /// Keep the file. Consumes the guard; its `PathBuf` is freed normally.
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TmpCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tmp_cleanup_tests {
+    use super::TmpCleanup;
+
+    #[test]
+    fn armed_guard_removes_the_temp_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("out.qz.tmp");
+        std::fs::write(&tmp, b"partial").unwrap();
+        drop(TmpCleanup::new(tmp.clone()));
+        assert!(!tmp.exists(), "an armed guard must remove the temp");
+    }
+
+    #[test]
+    fn disarmed_guard_keeps_the_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("out.qz.tmp");
+        std::fs::write(&tmp, b"done").unwrap();
+        TmpCleanup::new(tmp.clone()).disarm();
+        assert!(tmp.exists(), "a disarmed guard must leave the published file alone");
+    }
 }
 
 /// Initialize rayon's process-global thread pool to honor `-t` / `num_threads`,
@@ -928,6 +1363,45 @@ pub fn compress(args: &CompressConfig) -> Result<()> {
         );
     }
 
+    // One full attempt: reserve the temp, run the encoder, publish by rename. Split
+    // out of `compress` so the const-length retry below can run it a SECOND time with
+    // framing disabled, against a clean temp.
+    match compress_once(args) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Constant-length framing (no per-record length varint) is committed from
+            // chunk 0 and is worth ~2.6% of archive size, so it is on by default. It
+            // cannot be abandoned mid-stream: blocks are dispatched and compressed long
+            // before a chunk closes, so by the time a violating record shows up most of
+            // the chunk is already framed without varints. Starting over with framing
+            // off is the only correct recovery -- and it is exactly what the error used
+            // to tell the user to do by hand.
+            //
+            // Deliberately narrow: only THIS error type, only when framing was actually
+            // on, and only when every input is a regular file we can re-read. Anything
+            // else propagates untouched rather than being silently retried.
+            let recoverable = e.downcast_ref::<ConstLengthViolation>().is_some()
+                && args.advanced.const_lengths
+                && inputs_are_rereadable(&args.input);
+            if !recoverable {
+                return Err(e);
+            }
+            tracing::warn!("{e}");
+            tracing::warn!(
+                "constant-length framing does not hold for this input; restarting the \
+                 compression with it disabled (the archive will be a few percent larger)"
+            );
+            let mut retry = args.clone();
+            retry.advanced.const_lengths = false;
+            compress_once(&retry)
+        }
+    }
+}
+
+/// One complete compress attempt: reserve an O_EXCL temp beside the output, dispatch to
+/// the right encoder, then publish by rename. Leaves NO output behind on failure (the
+/// drop guard removes the temp), which is what makes retrying it safe.
+fn compress_once(args: &CompressConfig) -> Result<()> {
     // Compress to a randomized sibling temp file created with O_EXCL, then rename
     // atomically on success. The random name avoids colliding with a concurrent
     // job and, with O_EXCL, refuses to follow a pre-planted symlink (which would
@@ -947,12 +1421,6 @@ pub fn compress(args: &CompressConfig) -> Result<()> {
         args.output.with_file_name(name)
     };
 
-    struct TmpCleanup(std::path::PathBuf);
-    impl Drop for TmpCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
     // Reserve the temp with O_EXCL before any encoder opens it by path.
     create_new_for_write(&tmp_output).map_err(|e| {
         anyhow::anyhow!(
@@ -961,7 +1429,7 @@ pub fn compress(args: &CompressConfig) -> Result<()> {
             e
         )
     })?;
-    let tmp_guard = TmpCleanup(tmp_output.clone());
+    let tmp_guard = TmpCleanup::new(tmp_output.clone());
 
     let mut tmp_args = args.clone();
     tmp_args.output = tmp_output.clone();
@@ -985,7 +1453,7 @@ pub fn compress(args: &CompressConfig) -> Result<()> {
 
     // Success path: rename tmp → final. Disarm the drop guard first so a rename
     // failure (only e.g. cross-device) re-arms it ourselves and reports clearly.
-    std::mem::forget(tmp_guard);
+    tmp_guard.disarm();
     if let Err(e) = std::fs::rename(&tmp_output, &args.output) {
         let _ = std::fs::remove_file(&tmp_output);
         anyhow::bail!(
@@ -1004,40 +1472,60 @@ pub fn compress(args: &CompressConfig) -> Result<()> {
 /// (a warning is logged). Long-lived hosts (services, Python sessions) are therefore
 /// pinned to the thread count of the first compress/decompress call.
 pub fn decompress(args: &DecompressConfig) -> Result<()> {
+    let kind = ArchiveKind::of(&args.input)?;
+    decompress_with_kind(args, kind)
+}
+
+/// Decompress with an already-resolved archive kind.
+///
+/// Callers that have classified (the Python binding) pass what they know instead
+/// of paying a second disk read. `None` = not a v5 archive by path — a legacy
+/// file, or stdin (`-`), which is not seekable and cannot be classified by path.
+/// Both answers are real and both fall through to the same places they always did.
+pub fn decompress_with_kind(args: &DecompressConfig, kind: Option<ArchiveKind>) -> Result<()> {
     // Honor -t for EVERY mode before dispatch — paired/reference decode does not
     // route through decompress_impl::decompress (the only place the pool used to
     // be built). Idempotent.
     let _ = ensure_global_thread_pool(args.num_threads);
 
+    // Output-count contract, stated ONCE by `output_contract()` instead of being
+    // restated here as a bare integer set: `Single` writes the one `-o` directly,
+    // `Prefix` uses it as a prefix (→ `_R1.fastq`/`_R2.fastq`). Reject extra outputs
+    // LOUDLY instead of silently dropping `output[1..]` (the old behavior, which
+    // produced misnamed files), and explain THIS kind's rule rather than one
+    // sentence for every kind: a one-output archive has no prefix rule to be told
+    // about. Only paired-cluster is `TwoExact`, and its two exact paths are
+    // enforced inside `cluster::decompress_cluster`.
+    if args.output.len() != 1 {
+        match kind.map(ArchiveKind::output_contract) {
+            Some(OutputContract::Single) => anyhow::bail!(
+                "this archive decompresses to a single -o argument; got {} -o values",
+                args.output.len()
+            ),
+            Some(OutputContract::Prefix) => anyhow::bail!(
+                "this archive takes a single -o argument as the output PREFIX \
+                 (→ <prefix>_R1.fastq / <prefix>_R2.fastq); got {} -o values",
+                args.output.len()
+            ),
+            Some(OutputContract::TwoExact) | None => {}
+        }
+    }
     // Dispatch: reference and paired archives decode through their own bounded
     // paths (two output files); cluster falls through the force-check then routes;
     // single-end falls through entirely. A malformed-paired archive ERRORS here
     // rather than falling into the single-end parser.
-    let atype = v5_archive_type(&args.input)?;
-    // Output-count contract: every non-cluster mode takes exactly ONE `-o` — single-end
-    // and single-end-reference write it directly; paired and (non-cluster) reference use
-    // it as a PREFIX (→ `_R1.fastq`/`_R2.fastq`). Reject extra outputs LOUDLY instead of
-    // silently dropping `output[1..]` (the old behavior, which produced misnamed files).
-    // Only paired-cluster takes two exact paths, enforced inside `cluster::decompress_cluster`.
-    if matches!(atype, Some(0 | 1 | 2 | 4)) && args.output.len() != 1 {
-        anyhow::bail!(
-            "this archive decompresses to a single -o argument (paired/reference modes use \
-             it as a prefix → _R1.fastq/_R2.fastq); got {} -o values",
-            args.output.len()
-        );
-    }
-    match atype {
-        Some(0) => {} // single-end v5: fall through to the force-check + single-end decode
-        Some(1) => return paired::decompress_paired_v5(args),
-        Some(2) => return reference::decompress_reference(args),
-        Some(4) => return reference::decompress_reference_single(args),
-        Some(3) => {} // cluster: fall through so the shared force check runs first
-        Some(other) => anyhow::bail!("unknown v5 archive_type {other}"),
+    match kind {
+        Some(ArchiveKind::SingleEnd) => {} // fall through to the force-check + single-end decode
+        Some(ArchiveKind::Paired) => return paired::decompress_paired_v5(args),
+        Some(ArchiveKind::PairedRef) => return reference::decompress_reference(args),
+        Some(ArchiveKind::SingleRef) => return reference::decompress_reference_single(args),
+        // cluster: fall through so the shared force check runs first
+        Some(ArchiveKind::ClusterSingle) | Some(ArchiveKind::ClusterPaired) => {}
         None => {
             if legacy_marker(&args.input)?.is_some() {
                 anyhow::bail!("legacy archive no longer supported; recompress with the current qz");
             }
-            // Not a legacy marker → legitimate single-end v4: fall through.
+            // Not a legacy marker → legitimate single-end v4 or stdin: fall through.
         }
     }
 
@@ -1053,8 +1541,8 @@ pub fn decompress(args: &DecompressConfig) -> Result<()> {
             }
         }
     }
-    if atype == Some(3) {
-        return cluster::decompress_cluster(args);
+    if let Some(k) = kind.filter(|k| k.is_cluster()) {
+        return cluster::decompress_cluster(args, k);
     }
     decompress_impl::decompress(args)
 }
@@ -1067,6 +1555,17 @@ pub fn decompress(args: &DecompressConfig) -> Result<()> {
 /// --interleaved`. Single-output archive types (single-end 0, single-reference 4,
 /// single-cluster 3) have nothing to interleave and are rejected.
 pub fn decompress_interleaved(args: &DecompressConfig) -> Result<()> {
+    let kind = ArchiveKind::of(&args.input)?;
+    decompress_interleaved_with_kind(args, kind)
+}
+
+/// Interleaved decode with an already-resolved archive kind. `None` = not a v5
+/// archive by path (legacy, or stdin — which interleaved decode rejects outright,
+/// since it must seek to the footer locator).
+pub fn decompress_interleaved_with_kind(
+    args: &DecompressConfig,
+    kind: Option<ArchiveKind>,
+) -> Result<()> {
     let _ = ensure_global_thread_pool(args.num_threads);
 
     if args.output.len() != 1 {
@@ -1085,16 +1584,15 @@ pub fn decompress_interleaved(args: &DecompressConfig) -> Result<()> {
         );
     }
 
-    let atype = v5_archive_type(&args.input)?;
-    match atype {
-        Some(1) | Some(2) => {} // paired / paired-reference: the two-mate modes
-        Some(0) | Some(4) => anyhow::bail!(
+    match kind {
+        // paired / paired-reference: the two-mate modes
+        Some(ArchiveKind::Paired) | Some(ArchiveKind::PairedRef) => {}
+        Some(ArchiveKind::SingleEnd) | Some(ArchiveKind::SingleRef) => anyhow::bail!(
             "--interleaved applies only to paired archives; this is a single-end archive — decode it normally"
         ),
-        Some(3) => anyhow::bail!(
+        Some(ArchiveKind::ClusterSingle) | Some(ArchiveKind::ClusterPaired) => anyhow::bail!(
             "--interleaved applies only to paired archives; cluster archives are decoded without --interleaved"
         ),
-        Some(other) => anyhow::bail!("unknown v5 archive_type {other}"),
         None => {
             if legacy_marker(&args.input)?.is_some() {
                 anyhow::bail!("legacy archive no longer supported; recompress with the current qz");
@@ -1115,10 +1613,10 @@ pub fn decompress_interleaved(args: &DecompressConfig) -> Result<()> {
         }
     }
 
-    match atype {
-        Some(1) => paired::decompress_paired_interleaved_v5(args),
-        Some(2) => reference::decompress_reference_interleaved(args),
-        _ => unreachable!("atype validated to 1 or 2 above"),
+    match kind {
+        Some(ArchiveKind::Paired) => paired::decompress_paired_interleaved_v5(args),
+        Some(ArchiveKind::PairedRef) => reference::decompress_reference_interleaved(args),
+        _ => unreachable!("kind validated to Paired or PairedRef above"),
     }
 }
 
@@ -1136,35 +1634,46 @@ pub fn decompress_to_writer(
     archive_path: &std::path::Path,
     writer: &mut dyn std::io::Write,
 ) -> Result<()> {
+    let kind = ArchiveKind::of(archive_path)?;
+    decompress_to_writer_with_kind(archive_path, writer, kind)
+}
+
+/// Single-stream decode with an already-resolved archive kind. `None` = not a v5
+/// archive by path (legacy, or stdin).
+pub fn decompress_to_writer_with_kind(
+    archive_path: &std::path::Path,
+    writer: &mut dyn std::io::Write,
+    kind: Option<ArchiveKind>,
+) -> Result<()> {
     // Paired and reference archives produce two output streams; there is no
     // single-stream representation. Reject here rather than silently mis-decoding
     // as single-end. (Legacy paired/reference markers also error, via `legacy_marker`.)
-    match v5_archive_type(archive_path)? {
-        Some(0) => {} // single-end v5: fall through
-        Some(1) => anyhow::bail!(
+    match kind {
+        Some(ArchiveKind::SingleEnd) => {} // single-end v5: fall through
+        Some(ArchiveKind::Paired) => anyhow::bail!(
             "paired archive: use `qz decompress -o <prefix>`; single-stream output unsupported"
         ),
-        Some(2) => anyhow::bail!(
+        Some(ArchiveKind::PairedRef) => anyhow::bail!(
             "reference archive: use `qz decompress -o <prefix>`; single-stream output unsupported"
         ),
-        Some(3) => anyhow::bail!(
+        Some(ArchiveKind::ClusterSingle) | Some(ArchiveKind::ClusterPaired) => anyhow::bail!(
             "cluster archive: decompresses to a named file (use `decompress`), not a streaming writer"
         ),
-        Some(4) => anyhow::bail!(
+        Some(ArchiveKind::SingleRef) => anyhow::bail!(
             "single-end reference archives decompress to a named file (use `decompress`), not a writer"
         ),
-        Some(other) => anyhow::bail!("unknown v5 archive_type {other}"),
         None => {
             if legacy_marker(archive_path)?.is_some() {
                 anyhow::bail!("legacy archive no longer supported; recompress with the current qz");
             }
-            // Not a legacy marker → legitimate single-end v4: fall through.
+            // Not a legacy marker → legitimate single-end v4 or stdin: fall through.
         }
     }
     decompress_impl::decompress_to_writer_impl(archive_path, writer)
 }
 
 pub use decompress_impl::{ChunkLayout, VerifyMode, VerifyResult};
+pub use archive_kind::{ArchiveKind, OutputContract};
 pub use merge::{
     merge_archives, merge_archives_to_path, merge_reference_archives_to_path,
     merge_single_end_archives, merge_single_end_archives_to_path,
@@ -1179,6 +1688,16 @@ pub use range_compress::{ByteRange, PlanOverride, compress_byte_range, resolve_p
 /// to assign chunk ranges to per-socket workers.
 pub fn read_chunk_layout(archive: &std::path::Path) -> anyhow::Result<ChunkLayout> {
     decompress_impl::read_chunk_layout_impl(archive)
+}
+
+/// Test-only: per-chunk emitted byte counts, by reconstructing the archive.
+///
+/// `pub` only because Rust integration tests are separate crates and cannot reach
+/// `pub(crate)`; `#[cfg(test)]` would hide it from them too. Hidden from rustdoc so it
+/// does not read as supported API — it is a test entry point, not a feature.
+#[doc(hidden)]
+pub fn tally_for_test(archive: &std::path::Path) -> anyhow::Result<Vec<u64>> {
+    decompress_impl::tally_for_test(archive)
 }
 
 /// Test-only helper: parse the v5 front header from `path` and return the
@@ -1217,6 +1736,39 @@ impl std::fmt::Display for DirectWriteIntegrityError {
 
 impl std::error::Error for DirectWriteIntegrityError {}
 
+/// A record whose length disagrees with the constant-length framing committed from
+/// chunk 0.
+///
+/// A distinct type, not a plain `anyhow!`, so [`compress`] can retry with framing
+/// disabled WITHOUT also swallowing unrelated encode failures and silently redoing
+/// them. It must reach `compress` un-stringified: wrapping it with `anyhow!("...{e}")`
+/// anywhere on the way up turns the auto-recovery back into a hard failure.
+#[derive(Debug)]
+pub struct ConstLengthViolation(pub String);
+
+impl std::fmt::Display for ConstLengthViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ConstLengthViolation {}
+
+/// Inputs a failed compress can be re-read from byte 0.
+///
+/// The const-length retry re-opens every input and starts over, which is only sound
+/// for REGULAR files. `-`, a FIFO, or a process substitution has already been consumed
+/// by the failed attempt, and a second pass over it would read nothing -- producing a
+/// silently truncated archive, which is far worse than the error we are recovering from.
+pub(crate) fn inputs_are_rereadable(inputs: &[std::path::PathBuf]) -> bool {
+    !inputs.is_empty()
+        && inputs.iter().all(|p| {
+            std::fs::metadata(p)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        })
+}
+
 /// Decode only chunks `[chunk_start, chunk_end)` of a v5 archive into `out_parts`
 /// (1 path for single-end, 2 for paired/reference). For NUMA multi-process decode.
 ///
@@ -1240,6 +1792,43 @@ pub fn decode_chunk_range(
     decompress_impl::decode_chunk_range_impl(archive, chunk_start, chunk_end, threads, gzipped, gzip_level, out_parts, regions)
 }
 
+/// Per-mate deep-verify digest of ONE chunk range of a PAIRED REFERENCE archive
+/// (`archive_type == 2`), for NUMA multi-process verify.
+///
+/// Returns `((crc_r1, bytes_r1), (crc_r2, bytes_r2))` over chunks
+/// `[chunk_start, chunk_end)`. Ranges that TILE the archive exactly once, in
+/// order, fold back to the whole-archive deep-verify CRCs via
+/// [`crc_combine::crc32_combine`] — a gap, overlap or reordering silently yields
+/// a different digest, because this is a CRC and not a set hash.
+///
+/// `threads` sizes rayon's process-global pool (0 = all cores). A NUMA verify worker
+/// passes its own share so N pinned workers do not each claim the whole machine.
+pub fn verify_reference_range(
+    archive: &std::path::Path,
+    chunk_start: u32,
+    chunk_end: u32,
+    threads: usize,
+) -> Result<((u32, u64), (u32, u64))> {
+    let _ = ensure_global_thread_pool(threads);
+    reference::verify_reference_range(archive, chunk_start, chunk_end)
+}
+
+/// Assemble the paired-reference deep `VerifyResult` reported by `qz verify` from a
+/// per-mate `(crc32, bytes)` digest -- the ONE place the non-digest fields
+/// (`num_reads` doubling, reported encoding, compressor names) are computed, shared by
+/// the in-process verifier and the NUMA verify driver so they cannot drift.
+///
+/// `pairs` is the footer's pair count ([`ChunkLayout::num_reads`] on a type-2 archive),
+/// not the record count.
+pub fn reference_deep_verify_result(
+    pairs: u64,
+    r1: (u32, u64),
+    r2: (u32, u64),
+    elapsed_secs: f64,
+) -> VerifyResult {
+    reference::reference_deep_verify_result(pairs, r1, r2, elapsed_secs)
+}
+
 /// Conservative worker peak-RSS estimate for the NUMA gate's memory check.
 ///
 /// Returns an upper bound on how much memory one decode worker will use, in
@@ -1254,8 +1843,27 @@ pub fn decode_peak_rss_bound(
     decompress_impl::decode_peak_rss_bound_impl(encoding_type, archive_type, reference_resident_bytes)
 }
 
+/// Test-only counter of disk reads of the archive type. Compiled only under the
+/// `test-probes` feature -- it exists so the "one classification per operation"
+/// claim is MEASURED rather than asserted in a comment.
+#[cfg(feature = "test-probes")]
+static ARCHIVE_TYPE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test-only: how many times the archive type has been read from disk since the
+/// last reset.
+#[cfg(feature = "test-probes")]
+pub fn archive_type_read_count() -> u64 {
+    ARCHIVE_TYPE_READS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Test-only: zero the archive-type read counter.
+#[cfg(feature = "test-probes")]
+pub fn reset_archive_type_read_count() {
+    ARCHIVE_TYPE_READS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The v5 `archive_type` byte (0=single-end, 1=paired, 2=reference,
-/// 3=cluster-reorder, 4=single-end-reference) if `path` is
+/// 3=cluster-reorder, 4=single-end-reference, 5=paired-cluster-reorder) if `path` is
 /// a v5 chunk-major archive, else `None` (v4 / legacy — caller uses the
 /// `legacy_marker` probe). Reads only the 4-byte prefix; never errors on a
 /// short/non-QZ file (returns None so downstream parsers produce the precise
@@ -1265,8 +1873,19 @@ pub fn decode_peak_rss_bound(
 /// `None` here — the caller then falls through to the single-end stdin-spool
 /// path (paired/reference archives are never read from stdin). Without this
 /// short-circuit, `File::open("-")` would abort stdin decode/verify.
-fn v5_archive_type(path: &std::path::Path) -> Result<Option<u8>> {
+///
+/// `ArchiveKind::of` is its ONLY caller, which is what makes "one archive-type
+/// read per operation" a property of the code rather than a convention: the four
+/// `is_*_archive` predicates that used to call it here -- one open+read each, and
+/// chained three-deep by the Python binding -- are gone. Keep it that way; a new
+/// caller wanting the kind should take an `Option<ArchiveKind>` parameter instead.
+pub(crate) fn v5_archive_type(path: &std::path::Path) -> Result<Option<u8>> {
     use std::io::Read;
+    // Counted BEFORE the stdin short-circuit: a stdin classification is still a
+    // classification, and the threading contract is about how many times a caller
+    // asks, not how many bytes come back.
+    #[cfg(feature = "test-probes")]
+    ARCHIVE_TYPE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if crate::cli::is_stdio_path(path) {
         return Ok(None);
     }
@@ -1319,79 +1938,49 @@ fn legacy_marker(path: &std::path::Path) -> Result<Option<u8>> {
     }
 }
 
-/// Whether `path` is a paired QZ archive. Errors on malformed-paired bytes.
-/// Public helper so single-output API consumers (e.g. the Python binding) can
-/// reject paired archives without reaching into the private `paired` module.
-pub fn is_paired_archive(path: &std::path::Path) -> Result<bool> {
-    // Answers "is this a v5 paired archive?". A legacy (non-v5) archive is not a
-    // v5 paired archive, so it classifies as `Ok(false)` here; the recompress-hint
-    // rejection lives in the decompress/verify dispatch (via `legacy_marker`).
-    Ok(v5_archive_type(path)? == Some(1))
-}
-
-/// Whether `path` is a reference-mode QZ archive (v5 `archive_type == 2`).
-/// Public helper so single-output API consumers (e.g. the Python binding) can
-/// reject reference archives — which reconstruct two FASTQ files — without
-/// reaching into the public `reference` module.
-pub fn is_reference_archive(path: &std::path::Path) -> Result<bool> {
-    // Answers "is this a v5 reference archive?". Reference archives are now v5
-    // (archive_type 2). A legacy (non-v5) reference archive is not a v5 reference
-    // archive, so it classifies as `Ok(false)` here; the recompress-hint rejection
-    // lives in the decompress/verify dispatch (via `legacy_marker`).
-    Ok(v5_archive_type(path)? == Some(2))
-}
-
-/// Whether `path` is a PAIRED cluster archive — a v5 `archive_type == 3` archive
-/// whose directory carries mate-2 entries, so it reconstructs TWO FASTQ files.
-/// Single-end cluster (one output) returns `false`. Public helper so single-output
-/// API consumers (the Python binding) can reject the two-output case with a clear
-/// message instead of failing deep in `decompress_cluster_paired`.
-pub fn is_cluster_paired_archive(path: &std::path::Path) -> Result<bool> {
-    if v5_archive_type(path)? != Some(3) {
-        return Ok(false);
-    }
-    // Cluster single-vs-paired is a property of the directory (mate-2 presence),
-    // not the front header, so read the footer to classify.
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
-    let mut hb = [0u8; 8];
-    f.read_exact(&mut hb)?;
-    let header_end = u32::from_le_bytes(hb[4..8].try_into().unwrap()) as u64;
-    let dir = chunk_directory::read_v5_footer(path, header_end)?;
-    Ok(cluster::decode::is_paired(&dir))
-}
-
 /// Internal: a v5 reference-mode archive (paired type 2 OR single-end type 4). Used by
 /// the NUMA driver to decide whether to load whole-archive globals before sharding.
-/// NOTE: distinct from the PUBLIC `is_reference_archive`, which stays type-2-only
-/// (two-output reference) so qz-python does not reject the single-output type-4 archive.
+/// Deliberately coarser than `ArchiveKind`: the driver only asks "does this need the
+/// reference globals?", and both reference kinds answer yes. Routing that has to tell
+/// the two apart (one output vs two) matches on the kind instead.
 fn is_v5_reference(at: u8) -> bool {
     matches!(at, 2 | 4)
 }
 
-/// Whether `path` is a single-end reference QZ archive (v5 `archive_type == 4`).
-/// Public helper so single-output API consumers classify it like single-end
-/// default (one output) but still load the reference-globals memory bound.
-pub fn is_reference_single_archive(path: &std::path::Path) -> Result<bool> {
-    Ok(v5_archive_type(path)? == Some(4))
-}
-
 /// Verify a QZ archive: decompress all streams and compute CRC32.
 pub fn verify(config: &crate::cli::VerifyConfig) -> Result<VerifyResult> {
-    // Tri-state classification routes paired-reference / paired / single-end to
+    let kind = ArchiveKind::of(&config.input)?;
+    verify_with_kind(config, kind)
+}
+
+/// Verify with an already-resolved archive kind. `None` = not a v5 archive by
+/// path — a legacy file (rejected), or stdin (`-`), which verifies through the
+/// single-end spool exactly as it always did.
+pub fn verify_with_kind(
+    config: &crate::cli::VerifyConfig,
+    kind: Option<ArchiveKind>,
+) -> Result<VerifyResult> {
+    // Honour -t. Idempotent and process-global (see `ensure_global_thread_pool`);
+    // without it a verify -- including a pinned NUMA verify worker -- sizes rayon to
+    // every core on the box regardless of the requested budget.
+    let _ = ensure_global_thread_pool(config.num_threads);
+    // Classification routes paired-reference / paired / cluster / single-end to
     // their respective (deep/fast) verifiers.
-    match v5_archive_type(&config.input)? {
-        Some(0) => decompress_impl::verify(config), // single-end v5
-        Some(1) => paired::verify_paired_v5(&config.input, config.fast),
-        Some(2) => reference::verify_reference(&config.input, config.fast),
-        Some(3) => cluster::verify_cluster(&config.input, config.fast),
-        Some(4) => reference::verify_reference_single(&config.input, config.fast),
-        Some(other) => anyhow::bail!("unknown v5 archive_type {other}"),
+    match kind {
+        Some(ArchiveKind::SingleEnd) => decompress_impl::verify(config), // single-end v5
+        Some(ArchiveKind::Paired) => paired::verify_paired_v5(&config.input, config.fast),
+        Some(ArchiveKind::PairedRef) => reference::verify_reference(&config.input, config.fast),
+        Some(k @ (ArchiveKind::ClusterSingle | ArchiveKind::ClusterPaired)) => {
+            cluster::verify_cluster(&config.input, config.fast, k)
+        }
+        Some(ArchiveKind::SingleRef) => {
+            reference::verify_reference_single(&config.input, config.fast)
+        }
         None => {
             if legacy_marker(&config.input)?.is_some() {
                 anyhow::bail!("legacy archive no longer supported; recompress with the current qz");
             }
-            // Not a legacy marker → legitimate single-end v4.
+            // Not a legacy marker → legitimate single-end v4, or stdin.
             decompress_impl::verify(config)
         }
     }
@@ -1564,9 +2153,11 @@ mod v5_header_tests {
             QualityCompressor::Bsc,
             HeaderCompressor::Bsc,
             false,
+            false,
             0,
             0,
             /*archive_type=*/ 1,
+            crate::io::TextLayout::default(),
         )
         .unwrap();
         assert_eq!(buf[3], 1, "archive_type must be byte 3");
@@ -1584,9 +2175,11 @@ mod v5_header_tests {
             QualityCompressor::Bsc,
             HeaderCompressor::Bsc,
             false,
+            false,
             0,
             0,
             /*archive_type=*/ 9,
+            crate::io::TextLayout::default(),
         )
         .unwrap();
         assert!(FixedHeader::parse_v5(&buf).is_err());
@@ -1602,9 +2195,11 @@ mod v5_header_tests {
             QualityCompressor::Bsc,
             HeaderCompressor::Bsc,
             false,
+            false,
             0,
             0,
             /*archive_type=*/ 2,
+            crate::io::TextLayout::default(),
         )
         .unwrap();
         assert_eq!(buf[3], 2);
@@ -1612,8 +2207,8 @@ mod v5_header_tests {
     }
 
     #[test]
-    fn v5_header_accepts_4_rejects_5() {
-        // archive_type 4 (single-end reference) is now valid.
+    fn v5_header_accepts_5_rejects_6() {
+        // archive_type 5 (paired cluster-reorder) is now valid.
         let mut ok = Vec::new();
         write_v5_archive_header(
             &mut ok,
@@ -1622,15 +2217,17 @@ mod v5_header_tests {
             QualityCompressor::Bsc,
             HeaderCompressor::Columnar,
             false,
+            false,
             /*const_seq_len=*/ 0,
             /*const_qual_len=*/ 0,
-            /*archive_type=*/ 4,
+            /*archive_type=*/ 5,
+            crate::io::TextLayout::default(),
         )
         .unwrap();
-        assert_eq!(ok[3], 4, "archive_type must be byte 3");
-        assert_eq!(FixedHeader::parse_v5(&ok).unwrap().archive_type, 4);
+        assert_eq!(ok[3], 5, "archive_type must be byte 3");
+        assert_eq!(FixedHeader::parse_v5(&ok).unwrap().archive_type, 5);
 
-        // archive_type 5 is still out of range.
+        // archive_type 6 is out of range — the cap still bites at the new boundary.
         let mut bad = Vec::new();
         write_v5_archive_header(
             &mut bad,
@@ -1639,9 +2236,11 @@ mod v5_header_tests {
             QualityCompressor::Bsc,
             HeaderCompressor::Columnar,
             false,
+            false,
             0,
             0,
-            /*archive_type=*/ 5,
+            /*archive_type=*/ 6,
+            crate::io::TextLayout::default(),
         )
         .unwrap();
         assert!(FixedHeader::parse_v5(&bad).is_err());
@@ -1667,5 +2266,47 @@ mod varint_tests {
         let data = [0xACu8, 0x02]; // 44 | (2 << 7) = 300
         let mut off = 0;
         assert_eq!(read_varint(&data, &mut off), Some(300));
+    }
+}
+
+#[cfg(test)]
+mod const_length_retry_guard_tests {
+    use super::inputs_are_rereadable;
+
+    /// The retry re-opens every input and starts over. That is only sound for regular
+    /// files: a FIFO (or `-`, or a process substitution) was already drained by the
+    /// failed attempt, so a second pass reads nothing and would publish a SILENTLY
+    /// TRUNCATED archive -- strictly worse than the error being recovered from.
+    #[test]
+    fn only_regular_files_are_treated_as_rereadable() {
+        let td = tempfile::TempDir::new().unwrap();
+        let d = td.path();
+
+        let file = d.join("real.fastq");
+        std::fs::write(&file, b"@r\nACGT\n+\nIIII\n").unwrap();
+        assert!(inputs_are_rereadable(std::slice::from_ref(&file)));
+
+        // A directory is not re-readable as input either.
+        assert!(!inputs_are_rereadable(&[d.to_path_buf()]));
+        // A path that does not exist must not be assumed re-readable.
+        assert!(!inputs_are_rereadable(&[d.join("missing.fastq")]));
+        // No inputs at all is not a green light.
+        assert!(!inputs_are_rereadable(&[]));
+
+        // A FIFO is the case that actually matters.
+        let fifo = d.join("pipe.fastq");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if made {
+            assert!(
+                !inputs_are_rereadable(std::slice::from_ref(&fifo)),
+                "a FIFO must never be retried: the second pass would read nothing"
+            );
+            // One regular file alongside a FIFO must still be refused (paired input).
+            assert!(!inputs_are_rereadable(&[file.clone(), fifo]));
+        }
     }
 }

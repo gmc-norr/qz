@@ -6,7 +6,7 @@
 //! during encode (no global spool). This module provides:
 //!   1. [`write_fallback_pool`] — writes one (chunk,mate)'s FallbackPool as a v4
 //!      record-boundary block-stream (delegates to `backing`), rejecting any
-//!      literal larger than [`PER_RECORD_MAX_BYTES`].
+//!      literal larger than [`FALLBACK_LITERAL_MAX_BYTES`].
 //!   2. [`FallbackPoolReader`] — a lazy reader that decodes exactly ONE block
 //!      at a time and yields its literals in order (bounded by one block).
 
@@ -14,29 +14,27 @@ use super::super::bsc;
 use super::super::dna_utils::read_varint;
 use super::super::paired::streams as block_streams;
 use super::backing;
+use crate::limits::FALLBACK_LITERAL_MAX_BYTES;
 use anyhow::{Result, anyhow, bail};
-
-/// Hard cap on a single fallback literal. Anything larger is rejected before it
-/// is written — a literal this size signals corrupt/hostile input, not a read.
-pub const PER_RECORD_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Write a per-(chunk,mate) FallbackPool as a v4 record-boundary block-stream
 /// from the mate's fallback literals (in read order). The literals ARE the
 /// records, so this delegates to `backing::write_record_block_stream`. Returns
 /// the literal count written.
 ///
-/// Enforces the [`PER_RECORD_MAX_BYTES`] per-literal cap up front (this used to
-/// be the spool's guard; the spool is gone, so the cap lives here): a literal
-/// larger than the cap signals corrupt/hostile input, not a read.
+/// Enforces the [`FALLBACK_LITERAL_MAX_BYTES`] per-literal cap up front (this
+/// used to be the spool's guard; the spool is gone, so the cap is enforced
+/// here): a literal larger than the cap signals corrupt/hostile input, not a
+/// read.
 pub fn write_fallback_pool(
     out: &mut Vec<u8>,
     literals: &[&[u8]],
     target_bytes: usize,
 ) -> Result<u64> {
     for (i, lit) in literals.iter().enumerate() {
-        if lit.len() > PER_RECORD_MAX_BYTES {
+        if lit.len() > FALLBACK_LITERAL_MAX_BYTES {
             bail!(
-                "fallback literal {i} of {} bytes exceeds PER_RECORD_MAX_BYTES ({PER_RECORD_MAX_BYTES})",
+                "fallback literal {i} of {} bytes exceeds FALLBACK_LITERAL_MAX_BYTES ({FALLBACK_LITERAL_MAX_BYTES})",
                 lit.len()
             );
         }
@@ -176,13 +174,34 @@ mod tests {
     fn oversized_literal_rejected_by_pool_write() {
         // Ported from the deleted FallbackSpool::push guard: an over-cap literal
         // is now rejected by write_fallback_pool before any block is written.
-        let big = vec![b'A'; PER_RECORD_MAX_BYTES + 1];
+        let big = vec![b'A'; FALLBACK_LITERAL_MAX_BYTES + 1];
         let mut out = Vec::new();
         assert!(write_fallback_pool(&mut out, &[big.as_slice()], 16).is_err());
         // A pool of in-bounds literals still writes fine.
         out.clear();
         let n = write_fallback_pool(&mut out, &[b"ok".as_slice()], 16).unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// The other half of the cap boundary: a literal of EXACTLY
+    /// `FALLBACK_LITERAL_MAX_BYTES` is in bounds (the guard is `>`, not `>=`) and
+    /// must be written and read back intact. Without this, the cap+1 test above
+    /// is satisfied just as well by a guard that rejects everything at or above
+    /// the cap — which would silently drop legitimate at-cap literals.
+    #[test]
+    fn at_cap_literal_accepted_by_pool_write() {
+        // Exactly at the cap. Cheap to BSC: the content is irrelevant to the
+        // guard, and a repetitive block keeps the debug-build round-trip quick.
+        let at_cap = vec![b'A'; FALLBACK_LITERAL_MAX_BYTES];
+        let mut out = Vec::new();
+        let n = write_fallback_pool(&mut out, &[at_cap.as_slice()], META_TARGET).unwrap();
+        assert_eq!(n, 1);
+        // And it survives the round-trip, so "accepted" means written, not skipped.
+        let mut rdr = FallbackPoolReader::new(&out).unwrap();
+        let got = rdr.next_literal().unwrap().unwrap();
+        assert_eq!(got.len(), FALLBACK_LITERAL_MAX_BYTES);
+        assert_eq!(got, at_cap);
+        assert!(rdr.next_literal().unwrap().is_none());
     }
 
     #[test]

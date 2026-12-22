@@ -101,7 +101,12 @@ impl Default for CompressConfig {
 /// features not exposed in the production CLI. Used by integration tests and
 /// benchmark code.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(default)]
+// `default` fills in every key the file omits; `deny_unknown_fields` makes a key
+// this build does not know a hard error. Without the latter a misspelled or
+// misplaced option was silently dropped and the run quietly used defaults while
+// appearing to honour the config — `{"advanced": {...}}` (the library
+// `CompressConfig` shape) discarded every setting inside it without a word.
+#[serde(default, deny_unknown_fields)]
 pub struct AdvancedOptions {
     /// Quality score compressor
     pub quality_compressor: QualityCompressor,
@@ -124,6 +129,15 @@ pub struct AdvancedOptions {
     pub bsc_block_size_mb: usize,
     /// Records per chunk for chunked compression (default 2_500_000)
     pub chunk_records: usize,
+    /// Whether to use constant-length record framing when the first chunk's reads
+    /// are all one length (default true). The saving is the per-record length varint.
+    ///
+    /// The decision is committed to the front header from CHUNK 0, so a file that is
+    /// uniform at the start and varies later — valid FASTQ — is rejected mid-compress.
+    /// Setting this to `false` frames every record with an explicit length and accepts
+    /// such a file at a small size cost. The proper fix is per-chunk framing; this is
+    /// the documented way through until that lands.
+    pub const_lengths: bool,
     /// Number of chunks to compress simultaneously (default 4).
     /// Each concurrent chunk submits its BSC blocks to the shared rayon pool,
     /// keeping more threads busy. A window ≥ 2 raises 72-core utilisation from
@@ -144,6 +158,7 @@ impl Default for AdvancedOptions {
             quality_ctx_block_size: 500_000,
             bsc_block_size_mb: 25,
             chunk_records: 2_500_000,
+            const_lengths: true,
             compress_window: 4,
         }
     }
@@ -259,5 +274,58 @@ mod cluster_cfg_tests {
         assert_eq!(ClusterLevel::Balanced.zstd_level(), 16);
         assert_eq!(ClusterLevel::Fast.zstd_level(), 12);
         assert_eq!(ClusterLevel::Max.zstd_level(), 19);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `--config` JSON with a key this build does not know must be an ERROR.
+    ///
+    /// `AdvancedOptions` had `#[serde(default)]` and no `deny_unknown_fields`, so a
+    /// misspelled or misplaced key was silently dropped and the run used defaults
+    /// while appearing to honour the file. `{"advanced": {...}}` (the shape of the
+    /// library's own `CompressConfig`) is the easy mistake: every setting inside it
+    /// was ignored without a word.
+    #[test]
+    fn config_rejects_unknown_keys() {
+        for json in [
+            r#"{"advanced": {"chunk_records": 1000}}"#,
+            r#"{"chunk_record": 1000}"#,
+            r#"{"chunk_records": 1000, "not_a_real_option": true}"#,
+        ] {
+            let err = match serde_json::from_str::<AdvancedOptions>(json) {
+                Err(e) => e,
+                Ok(_) => panic!("an unknown config key must be rejected: {json}"),
+            };
+            assert!(
+                err.to_string().contains("unknown field"),
+                "expected an unknown-field error for {json}, got: {err}"
+            );
+        }
+    }
+
+    /// Known keys must still parse, and unset ones must still take their defaults.
+    #[test]
+    fn config_accepts_known_keys_and_defaults_the_rest() {
+        let parsed: AdvancedOptions =
+            serde_json::from_str(r#"{"chunk_records": 1000}"#).expect("known key must parse");
+        assert_eq!(parsed.chunk_records, 1000);
+        // A bool whose serde default is `false` but whose real default is `true` is a
+        // trap: container-level `#[serde(default)]` fills from `Self::default()`, so
+        // an absent key must still leave const framing ON.
+        assert!(
+            parsed.const_lengths,
+            "an absent const_lengths must default to true, not to bool::default()"
+        );
+        let off: AdvancedOptions = serde_json::from_str(r#"{"const_lengths": false}"#)
+            .expect("const_lengths must be settable from --config");
+        assert!(!off.const_lengths);
+        assert_eq!(
+            parsed.bsc_block_size_mb,
+            AdvancedOptions::default().bsc_block_size_mb,
+            "unset keys must keep their defaults"
+        );
     }
 }

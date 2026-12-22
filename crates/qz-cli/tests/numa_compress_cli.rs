@@ -155,12 +155,22 @@ fn write_config(d: &Path, chunk_records: usize) -> PathBuf {
 }
 
 #[test]
-fn const_length_violation_in_shard_errors_not_corrupts() {
-    // chunk_records=8 → BOTH the parent's plan resolution AND the in-process compress
-    // resolve const-60 from the uniform 60bp head. A shard that starts on a 61bp
-    // record fails the worker's forced first-chunk const-validation (C1 fix) → exit 1.
-    // Under auto the in-process fallback hits the SAME genuine const violation and ALSO
-    // errors — so qz REJECTS the input rather than emitting a corrupt archive.
+fn const_length_violation_recovers_under_auto_and_errors_under_fixed() {
+    // chunk_records=8 → both the parent's plan resolution and the in-process compress
+    // resolve const-60 from the uniform 60bp head, and the 61bp tail violates it.
+    //
+    // This used to REJECT the input under both `--numa auto` and `--numa N`. It no
+    // longer does under `auto`: the in-process fallback now restarts the compression
+    // with constant-length framing disabled and produces a valid, LOSSLESS archive.
+    // The losslessness assertion is the important half — the original contract was
+    // "error rather than emit a corrupt archive", and recovering is only an improvement
+    // if the archive it emits is actually right.
+    //
+    // A fixed `--numa N` still errors. The shards cannot recover: each one resolves its
+    // own framing from its own first chunk, so a merged archive could mix framings. That
+    // asymmetry is the SAME contract every other fallback reason already follows —
+    // `auto` degrades to a correct in-process run, an explicit `--numa N` refuses rather
+    // than pretending it sharded.
     let td = tempfile::TempDir::new().unwrap();
     let d = td.path();
     let cfg = write_config(d, 8);
@@ -170,15 +180,27 @@ fn const_length_violation_in_shard_errors_not_corrupts() {
     for i in 0..200 { s.push_str(&format!("@t{i}\n{}\n+\n{}\n", "C".repeat(61), "I".repeat(61))); }
     std::fs::write(&input, &s).unwrap();
 
-    for numa in ["auto", "4"] {
-        let out = d.join(format!("var_{numa}.qz"));
-        let o = run(&["compress", "-i", input.to_str().unwrap(), "-o", out.to_str().unwrap(),
-                      "-w", d.to_str().unwrap(), "-t", "4", "--config", cfg.to_str().unwrap(),
-                      "--numa", numa, "-f"],
-                   &[("QZ_NUMA_FORCE_WORKERS", "4")]);
-        assert!(!o.status.success(), "const-length violation under --numa {numa} must error, not corrupt");
-        assert!(!out.exists(), "no archive must be left at the final path under --numa {numa}");
-    }
+    // auto: recovers in-process, and the archive must reproduce the input exactly.
+    let auto_out = d.join("var_auto.qz");
+    let o = run(&["compress", "-i", input.to_str().unwrap(), "-o", auto_out.to_str().unwrap(),
+                  "-w", d.to_str().unwrap(), "-t", "4", "--config", cfg.to_str().unwrap(),
+                  "--numa", "auto", "-f"],
+               &[("QZ_NUMA_FORCE_WORKERS", "4")]);
+    assert!(o.status.success(),
+            "--numa auto must recover from a const-length violation: {}",
+            String::from_utf8_lossy(&o.stderr));
+    assert_eq!(decompress_text(&auto_out, d), s,
+               "the recovered archive must be LOSSLESS -- recovering into corruption \
+                would be worse than the refusal it replaced");
+
+    // fixed: still refuses, and leaves nothing behind.
+    let fixed_out = d.join("var_fixed.qz");
+    let o = run(&["compress", "-i", input.to_str().unwrap(), "-o", fixed_out.to_str().unwrap(),
+                  "-w", d.to_str().unwrap(), "-t", "4", "--config", cfg.to_str().unwrap(),
+                  "--numa", "4", "-f"],
+               &[("QZ_NUMA_FORCE_WORKERS", "4")]);
+    assert!(!o.status.success(), "an explicit --numa 4 must still error, not silently recover");
+    assert!(!fixed_out.exists(), "no archive may be left at the final path under --numa 4");
 }
 
 #[test]

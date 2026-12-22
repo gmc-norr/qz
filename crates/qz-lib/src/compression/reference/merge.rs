@@ -202,6 +202,27 @@ pub(crate) fn merge_reference_core(
     let mut num_reads: u64 = 0;
     let overflow = || anyhow::anyhow!("qz merge: archive metadata overflow (forged input?)");
 
+    // Same rule as the single/paired merge: only the LAST input's final-terminator value
+    // survives into the merged footer, and a non-final input that ends unterminated had
+    // its last chunk's decoded-size entry shortened at encode. In the merged archive that
+    // chunk is no longer last, so decode emits the full line ending and overruns its
+    // region. Refuse rather than emit an archive that fails only on one decode path.
+    // Testing `n == 0` was not enough: a CRLF archive ending in a bare `\r` stores 1, which
+    // is short but non-zero. Compare against the archive's own line-ending length.
+    let nl_len = hdr0.text_layout().line_ending.bytes().len();
+    for (i, shard) in shards.iter().enumerate().take(shards.len().saturating_sub(1)) {
+        crate::compression::merge::refuse_short_nonfinal_terminator(
+            i,
+            shard.dir.final_terminator_len,
+            usize::from(n_mates),
+            nl_len,
+        )?;
+    }
+    let final_terminator_len = shards
+        .last()
+        .map(|s| s.dir.final_terminator_len)
+        .unwrap_or([1, 1]);
+
     for shard in &shards {
         let mut f = std::fs::File::open(&shard.path)?;
         for e in shard.dir.entries.iter().filter(|e| e.chunk_index != GLOBAL_SENTINEL) {
@@ -249,8 +270,23 @@ pub(crate) fn merge_reference_core(
         &mut merged,
     )?;
 
+    // Reference mode never reads FASTA, so every shard reports 0; check anyway rather than
+    // assume, since a non-zero here would mean the shards are not what we think.
+    let (fasta_wrap_width, fasta_max_line) = crate::compression::merge::common_fasta_layout(
+        &shards
+            .iter()
+            .map(|s| (s.dir.fasta_wrap_width, s.dir.fasta_max_line))
+            .collect::<Vec<_>>(),
+    )?;
     // Self-check the rebuilt directory with decode's own validators, then write tail.
-    let dir = ChunkDirectory { num_reads, num_chunks: chunk_base, entries: merged };
+    let dir = ChunkDirectory {
+        final_terminator_len,
+        fasta_wrap_width,
+        fasta_max_line,
+        num_reads,
+        num_chunks: chunk_base,
+        entries: merged,
+    };
     validate_directory_spans(&dir.entries, header_end0, pos)?;
     validate(&dir)?;
     write_footer_and_locator(out, &dir)?;

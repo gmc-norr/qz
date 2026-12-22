@@ -170,15 +170,7 @@ pub fn decompress_reference_single(a: &DecompressConfig) -> Result<()> {
     let mut tmp_os = out.clone().into_os_string();
     tmp_os.push(crate::compression::atomic_tmp_suffix());
     let tmp: std::path::PathBuf = tmp_os.into();
-    struct TmpCleanup(std::path::PathBuf, bool);
-    impl Drop for TmpCleanup {
-        fn drop(&mut self) {
-            if self.1 {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-    }
-    let mut guard = TmpCleanup(tmp.clone(), true);
+    let guard = crate::compression::TmpCleanup::new(tmp.clone());
 
     let mut w = std::io::BufWriter::new(crate::compression::create_new_for_write(&tmp)?);
     decode_reference_single_streaming(&a.input, reader, &dir, &hdr, &mut w, None)?;
@@ -187,7 +179,7 @@ pub fn decompress_reference_single(a: &DecompressConfig) -> Result<()> {
 
     std::fs::rename(&tmp, out)
         .map_err(|e| anyhow::anyhow!("Failed to rename temp file to {}: {e}", out.display()))?;
-    guard.1 = false; // published — disarm the cleanup
+    guard.disarm(); // published — disarm the cleanup
     Ok(())
 }
 
@@ -636,9 +628,13 @@ fn emit_chunk_mate(
     bits_per_qual: usize,
     quality_binning: QualityBinning,
     is_fasta: bool,
+    layout: crate::io::TextLayout,
     out: &mut dyn std::io::Write,
     buf: &mut Vec<u8>,
     record_base: u64,
+    // `Some(n)` iff this chunk ends the ARCHIVE for this output, so its last record
+    // emits `n` terminator bytes. `None` for any earlier chunk or a partial range.
+    final_terminator_len: Option<usize>,
 ) -> Result<()> {
     debug_assert!(h_cur.is_some() ^ decoded_headers.is_some(), "exactly one header source");
     let no_rc: Vec<u8> = Vec::new(); // reference applies RC inside reconstruct_read
@@ -685,7 +681,9 @@ fn emit_chunk_mate(
             &no_rc,
             &qi,
             is_fasta,
+            layout,
             est_per_record,
+            if done + batch_n == seqs.len() { final_terminator_len } else { None },
         )?;
         for chunk_out in &assembled {
             if push_and_flush(out, buf, chunk_out)? {
@@ -727,9 +725,13 @@ fn emit_chunk_pair_interleaved(
     bits_per_qual: usize,
     quality_binning: QualityBinning,
     is_fasta: bool,
+    layout: crate::io::TextLayout,
     out: &mut dyn std::io::Write,
     buf: &mut Vec<u8>,
     record_base: u64,
+    // ONE interleaved file ends with R2's last record, so only mate 1's value applies
+    // here; R1's last record sits mid-file and stays fully terminated.
+    final_terminator_len: Option<usize>,
 ) -> Result<()> {
     if r1_seqs.len() != r2_seqs.len() {
         bail!(
@@ -809,7 +811,8 @@ fn emit_chunk_pair_interleaved(
             si.push(r2_seqs[done + k].clone());
             qii.push(q2it.next().unwrap());
         }
-        let assembled = format_batch_parallel(&hi, &si, &no_rc, &qii, is_fasta, est_per_record)?;
+        let assembled = format_batch_parallel(&hi, &si, &no_rc, &qii, is_fasta, layout, est_per_record,
+            if done + batch_n == r1_seqs.len() { final_terminator_len } else { None })?;
         for chunk_out in &assembled {
             if push_and_flush(out, buf, chunk_out)? {
                 return Ok(()); // downstream pipe closed
@@ -934,6 +937,7 @@ fn decode_reference_streaming(
     };
     let const_qual_len = hdr.const_qual_len as usize; // reference reads vary ⇒ 0
     let is_fasta = hdr.is_fasta();
+    let layout = hdr.text_layout();
     // Walk only the requested chunk range; `None` = the whole archive (byte-identical).
     let (chunk_lo, chunk_hi) = chunk_range.unwrap_or((0, dir.num_chunks));
 
@@ -1050,25 +1054,28 @@ fn decode_reference_streaming(
                     r2_seqs.len()
                 );
             }
+            // Archive-scoped: a partial chunk range does not end the archive.
+            let ends_archive = c + 1 == chunk_hi && chunk_hi >= dir.num_chunks;
+            let t = |m: usize| ends_archive.then_some(dir.final_terminator_len[m] as usize);
             match sink {
                 RefSink::Two(w1, w2) => {
                     emit_chunk_mate(
                         &r1_seqs, h1_cur.as_mut(), r1_decoded, q1_cur.as_mut(), is_fqz_q1,
-                        const_qual_len, bits_per_qual, quality_binning, is_fasta,
-                        &mut **w1, &mut buf1, record_base,
+                        const_qual_len, bits_per_qual, quality_binning, is_fasta, layout,
+                        &mut **w1, &mut buf1, record_base, t(0),
                     )?;
                     emit_chunk_mate(
                         &r2_seqs, h2_cur.as_mut(), r2_decoded, q2_cur.as_mut(), is_fqz_q2,
-                        const_qual_len, bits_per_qual, quality_binning, is_fasta,
-                        &mut **w2, &mut buf2, record_base,
+                        const_qual_len, bits_per_qual, quality_binning, is_fasta, layout,
+                        &mut **w2, &mut buf2, record_base, t(1),
                     )?;
                 }
                 RefSink::Interleaved(w) => {
                     emit_chunk_pair_interleaved(
                         &r1_seqs, h1_cur.as_mut(), r1_decoded, q1_cur.as_mut(), is_fqz_q1,
                         &r2_seqs, h2_cur.as_mut(), r2_decoded, q2_cur.as_mut(), is_fqz_q2,
-                        const_qual_len, bits_per_qual, quality_binning, is_fasta,
-                        &mut **w, &mut buf1, record_base,
+                        const_qual_len, bits_per_qual, quality_binning, is_fasta, layout,
+                        &mut **w, &mut buf1, record_base, t(1),
                     )?;
                 }
             }
@@ -1116,6 +1123,7 @@ fn decode_reference_single_streaming(
     };
     let const_qual_len = hdr.const_qual_len as usize; // reference reads vary ⇒ 0
     let is_fasta = hdr.is_fasta();
+    let layout = hdr.text_layout();
     let (chunk_lo, chunk_hi) = chunk_range.unwrap_or((0, dir.num_chunks));
 
     let globals = decode_globals(&reader, dir)?;
@@ -1171,9 +1179,14 @@ fn decode_reference_single_streaming(
                 bits_per_qual,
                 quality_binning,
                 is_fasta,
+                layout,
                 w,
                 &mut buf,
                 record_base,
+                // Type 4 is single-output; the writer stamped the same value in both
+                // slots, so mate 0 is the whole story. Archive-scoped predicate.
+                (c + 1 == chunk_hi && chunk_hi >= dir.num_chunks)
+                    .then_some(dir.final_terminator_len[0] as usize),
             )?;
             record_base += seqs.len() as u64;
         }
@@ -1242,6 +1255,65 @@ fn open_ref_single(input: &std::path::Path) -> Result<(RefReader, ChunkDirectory
     open_ref_typed(input, 4)
 }
 
+/// Cosmetic `encoding_type` reported in a reference archive's `VerifyResult`
+/// (reference archives are identified on the wire by v5 `archive_type == 2`, not
+/// by this byte; this is purely a display tag for `qz verify`).
+const REFERENCE_REPORTED_ENCODING: u8 = 0xF2;
+
+/// The reference-specific half of fast verify: how ONE directory entry's bytes
+/// break into CRC-checkable blocks, by role. Passed to the shared
+/// `decompress_impl::fast_verify_walk` as its `Decompose` by BOTH
+/// `verify_reference` and `verify_reference_single`: the two archive kinds differ
+/// in `num_reads` and in the front header's expected type, never in framing, so
+/// this is one function rather than a closure copied into each verifier.
+///
+/// Returns `(blocks, Σ record_count, bytes_to_tally)`. Reference's tally
+/// convention is the WHOLE entry, including the ReferenceMeta 9-byte prefix that
+/// is not part of any block.
+fn reference_decompose(e: &ChunkDirEntry, e_bytes: &[u8]) -> Result<(u32, u64, u64)> {
+    use crate::compression::paired::streams;
+    let (blocks, rc_sum) = match e.role {
+        StreamRole::PackedBacking | StreamRole::NBitmap => {
+            backing::verify_block_stream_crc(e_bytes)?
+        }
+        StreamRole::ChunkDecodedSizes => {
+            // Cross-cutting global written via the shared `write_role_blocks` as ONE
+            // v5 block frame ([block_len][record_count][crc32][payload]) — NOT the
+            // reference block-stream the `_` arm reads. Verify that single frame's CRC
+            // (mirrors `read_chunk_layout`'s parse). Counts as 1 block, no records.
+            let f = crate::compression::bsc::parse_block_frame(e_bytes)
+                .map_err(|err| anyhow::anyhow!("ChunkDecodedSizes entry: {err:#}"))?;
+            crate::compression::bsc::verify_block_frame_crc(
+                f.crc,
+                f.record_count,
+                f.payload,
+            )?;
+            // The frame's record_count == the directory entry's record_count
+            // (both = num_chunks, set together by `write_role_blocks`); return it
+            // so the walker's `rc_sum == e.record_count` cross-check holds.
+            (1u32, f.record_count as u64)
+        }
+        StreamRole::ReferenceMeta => {
+            // ReferenceMeta = [meta_version:1B][digest:8B] then a record
+            // block-stream; CRC-walk only the block-stream tail.
+            let stream = e_bytes.get(9..).ok_or_else(|| {
+                anyhow::anyhow!("ReferenceMeta entry shorter than 9-byte prefix")
+            })?;
+            let pls = streams::decode_block_payloads(stream)?;
+            let rc_sum: u64 = pls.iter().map(|(rc, _)| *rc as u64).sum();
+            (pls.len() as u32, rc_sum)
+        }
+        _ => {
+            let pls = streams::decode_block_payloads(e_bytes)?; // CRC-verifies every block
+            let rc_sum: u64 = pls.iter().map(|(rc, _)| *rc as u64).sum();
+            (pls.len() as u32, rc_sum)
+        }
+    };
+    // Reference's tally convention: the WHOLE entry, including the
+    // ReferenceMeta 9-byte prefix that is not part of any block.
+    Ok((blocks, rc_sum, e_bytes.len() as u64))
+}
+
 /// Verify a reference archive.
 ///
 /// **Deep** (`fast == false`): full reconstruct via
@@ -1258,18 +1330,21 @@ fn open_ref_single(input: &std::path::Path) -> Result<(RefReader, ChunkDirectory
 /// `streams::write_block_stream` framing (verified via
 /// `streams::decode_block_payloads`). In both cases Σ per-block record_count is
 /// cross-checked against the entry's declared `record_count`.
-/// Cosmetic `encoding_type` reported in a reference archive's `VerifyResult`
-/// (reference archives are identified on the wire by v5 `archive_type == 2`, not
-/// by this byte; this is purely a display tag for `qz verify`).
-const REFERENCE_REPORTED_ENCODING: u8 = 0xF2;
-
+///
+/// The entry walk itself is the SHARED `decompress_impl::fast_verify_walk`: it
+/// seeks and reads each entry (one entry in RAM at a time, so fast verify stays
+/// bounded-RAM) and runs the Σ record_count cross-check. Only the framing
+/// dispatch above is reference-specific. Note that the walk opens its own file
+/// handle rather than reusing `RefReader`; `RefReader`'s per-entry bounds check
+/// is redundant here because `open_ref` has already run
+/// `validate_directory_spans`, which proves every `[offset, offset+length)` lies
+/// inside `[header_end, footer_start)`.
 pub(crate) fn verify_reference(
     input: &std::path::Path,
     fast: bool,
 ) -> Result<crate::compression::VerifyResult> {
     use crate::cli::{HeaderCompressor, QualityCompressor};
     use crate::compression::paired::CrcWriter;
-    use crate::compression::paired::streams;
     use crate::compression::{VerifyMode, VerifyResult};
 
     let started = std::time::Instant::now();
@@ -1277,94 +1352,28 @@ pub(crate) fn verify_reference(
     let num_reads = dir.num_reads.saturating_mul(2) as usize; // 2 mates per pair
 
     if fast {
-        let mut blocks_verified: u32 = 0;
-        let mut total_bytes: u64 = 0;
-        // Cross-check that NBitmap and Consensus declare the same base count
-        // (already enforced by the footer validator, but re-asserted here).
-        let mut consensus_bases: Option<u64> = None;
-        let mut nbitmap_bases: Option<u64> = None;
 
-        for e in &dir.entries {
-            // Read each entry's payload on demand (positioned read) — no
-            // whole-archive buffer. `e_bytes` (owned Vec) derefs to `&[u8]` at
-            // every consumer below.
-            let e_bytes = reader.read_entry(e.offset, e.length)?;
-            let (blocks, rc_sum) = match e.role {
-                StreamRole::PackedBacking | StreamRole::NBitmap => {
-                    backing::verify_block_stream_crc(&e_bytes)?
-                }
-                StreamRole::ChunkDecodedSizes => {
-                    // Cross-cutting global written via the shared `write_role_blocks` as ONE
-                    // v5 block frame ([block_len][record_count][crc32][payload]) — NOT the
-                    // reference block-stream the `_` arm reads. Verify that single frame's CRC
-                    // (mirrors `read_chunk_layout`'s parse). Counts as 1 block, no records.
-                    if e_bytes.len() < 12 {
-                        anyhow::bail!("ChunkDecodedSizes entry shorter than 12-byte frame header");
-                    }
-                    let block_len = u32::from_le_bytes(e_bytes[0..4].try_into().unwrap()) as usize;
-                    let record_count = u32::from_le_bytes(e_bytes[4..8].try_into().unwrap());
-                    let crc = u32::from_le_bytes(e_bytes[8..12].try_into().unwrap());
-                    let payload = &e_bytes[12..];
-                    if payload.len() != block_len {
-                        anyhow::bail!(
-                            "ChunkDecodedSizes frame: block_len {block_len} != payload {}",
-                            payload.len()
-                        );
-                    }
-                    crate::compression::bsc::verify_block_frame_crc(crc, record_count, payload)?;
-                    // The frame's record_count == the directory entry's record_count
-                    // (both = num_chunks, set together by `write_role_blocks`); return it
-                    // so the `rc_sum == e.record_count` cross-check below holds.
-                    (1u32, record_count as u64)
-                }
-                StreamRole::ReferenceMeta => {
-                    // ReferenceMeta = [meta_version:1B][digest:8B] then a record
-                    // block-stream; CRC-walk only the block-stream tail.
-                    let stream = e_bytes.get(9..).ok_or_else(|| {
-                        anyhow::anyhow!("ReferenceMeta entry shorter than 9-byte prefix")
-                    })?;
-                    let pls = streams::decode_block_payloads(stream)?;
-                    let rc_sum: u64 = pls.iter().map(|(rc, _)| *rc as u64).sum();
-                    (pls.len() as u32, rc_sum)
-                }
-                _ => {
-                    let pls = streams::decode_block_payloads(&e_bytes)?; // CRC-verifies every block
-                    let rc_sum: u64 = pls.iter().map(|(rc, _)| *rc as u64).sum();
-                    (pls.len() as u32, rc_sum)
-                }
-            };
-            if rc_sum != e.record_count {
-                bail!(
-                    "entry (chunk {}, mate {}, role {:?}) block record_count sum {} != {}",
-                    e.chunk_index,
-                    e.mate,
-                    e.role,
-                    rc_sum,
-                    e.record_count
-                );
-            }
-            match e.role {
-                StreamRole::PackedBacking => consensus_bases = Some(rc_sum),
-                StreamRole::NBitmap => nbitmap_bases = Some(rc_sum),
-                _ => {}
-            }
-            blocks_verified += blocks;
-            total_bytes += e_bytes.len() as u64;
-        }
+        // skip_global = false: reference's globals ARE walked (PackedBacking,
+        // NBitmap, IntervalMap, ReferenceMeta and ChunkDecodedSizes all live at
+        // GLOBAL_SENTINEL and every one is CRC-checked).
+        let stats = crate::compression::decompress_impl::fast_verify_walk(
+            input,
+            &dir,
+            false,
+            &mut reference_decompose,
+        )?;
 
-        if consensus_bases != nbitmap_bases {
-            bail!(
-                "N-bitmap base count {:?} != consensus base count {:?}",
-                nbitmap_bases,
-                consensus_bases
-            );
-        }
+        // No post-walk NBitmap/Consensus base-count comparison: `open_ref` ran
+        // `validate_reference_directory` (reference/format.rs), which already
+        // proves the two globals' `record_count`s agree.
 
         return Ok(VerifyResult {
             num_reads,
             encoding_type: REFERENCE_REPORTED_ENCODING,
             header_compressor: HeaderCompressor::Columnar,
             quality_compressor: QualityCompressor::Auto,
+            // Reference reports ZERO per-role compressed lengths. Deliberately NOT
+            // populated from `stats.per_role_bytes`: that would move a reported number.
             headers_compressed_len: 0,
             sequences_compressed_len: 0,
             qualities_compressed_len: 0,
@@ -1373,8 +1382,8 @@ pub(crate) fn verify_reference(
             // reconstruction, so there is no per-mate CRC to report here. Per-mate
             // CRCs are a deep-verify feature.
             r2_crc32: None,
-            total_bytes,
-            blocks_verified,
+            total_bytes: stats.total_bytes,
+            blocks_verified: stats.blocks_verified,
             mode: VerifyMode::Fast,
             elapsed_secs: started.elapsed().as_secs_f64(),
         });
@@ -1384,8 +1393,9 @@ pub(crate) fn verify_reference(
     // Two CrcWriter sinks (one per mate) drive the reconstruction without ever
     // materialising a full-FASTQ Vec — peak verify RAM is bounded by one chunk's
     // working set plus the globals, constant in decoded output size. R1 and R2
-    // get separate CRC32s (no crc32_combine exists, so we report both): `crc32`
-    // carries the R1 CRC and `r2_crc32` the R2 CRC. `total_bytes` is the sum.
+    // get separate CRC32s (they are DIFFERENT byte streams, so they are reported
+    // separately rather than combined): `crc32` carries the R1 CRC and `r2_crc32`
+    // the R2 CRC. `total_bytes` is the sum.
     let mut s1 = CrcWriter {
         crc: flate2::Crc::new(),
         bytes: 0,
@@ -1405,25 +1415,93 @@ pub(crate) fn verify_reference(
         &mut RefSink::Two(&mut s1, &mut s2),
         None,
     )?;
-    let r1_crc = s1.crc.sum();
-    let r2_crc = s2.crc.sum();
-    let total_bytes = s1.bytes + s2.bytes;
+    Ok(reference_deep_verify_result(
+        dir.num_reads,
+        (s1.crc.sum(), s1.bytes),
+        (s2.crc.sum(), s2.bytes),
+        started.elapsed().as_secs_f64(),
+    ))
+}
 
-    Ok(VerifyResult {
-        num_reads,
+/// Assemble the paired-reference DEEP `VerifyResult` from a per-mate `(crc32, bytes)`
+/// digest.
+///
+/// Two callers produce that digest in completely different ways: `verify_reference`
+/// decodes the whole archive in-process, while the NUMA verify driver folds one digest
+/// per shard with [`crate::compression::crc_combine::crc32_combine`]. Everything
+/// OUTSIDE the digest -- `num_reads`, the reported encoding, the compressor names --
+/// must come out identical either way, so it is computed here exactly once.
+///
+/// In particular `pairs` is the FOOTER's pair count and the `* 2` below is the only
+/// place the two-records-per-pair doubling lives. A driver that re-derived it would be
+/// free to get it wrong, and no single-path test would notice: both paths would still
+/// agree with themselves.
+pub fn reference_deep_verify_result(
+    pairs: u64,
+    r1: (u32, u64),
+    r2: (u32, u64),
+    elapsed_secs: f64,
+) -> crate::compression::VerifyResult {
+    use crate::cli::{HeaderCompressor, QualityCompressor};
+    use crate::compression::{VerifyMode, VerifyResult};
+
+    VerifyResult {
+        num_reads: pairs.saturating_mul(2) as usize, // 2 mates per pair
         encoding_type: REFERENCE_REPORTED_ENCODING,
         header_compressor: HeaderCompressor::Columnar,
         quality_compressor: QualityCompressor::Auto,
         headers_compressed_len: 0,
         sequences_compressed_len: 0,
         qualities_compressed_len: 0,
-        crc32: r1_crc,
-        r2_crc32: Some(r2_crc),
-        total_bytes,
+        crc32: r1.0,
+        r2_crc32: Some(r2.0),
+        total_bytes: r1.1.saturating_add(r2.1),
         blocks_verified: 0,
         mode: VerifyMode::Deep,
-        elapsed_secs: started.elapsed().as_secs_f64(),
-    })
+        elapsed_secs,
+    }
+}
+
+/// Per-mate deep-verify digest of ONE chunk range of a paired reference archive.
+///
+/// The whole-archive deep verify (`verify_reference`) is exactly this with the
+/// range set to the whole archive: the same `decode_reference_streaming` driving
+/// the same two `CrcWriter` sinks, only `Some((a, b))` instead of `None`.
+///
+/// Returns `((crc_r1, bytes_r1), (crc_r2, bytes_r2))` for chunks `[a, b)`. Ranges
+/// that TILE the archive in order can be folded back into the whole-archive CRC
+/// with [`crate::compression::crc_combine::crc32_combine`] — which is what makes a
+/// NUMA-sharded verify possible, since the CRC fold is otherwise order-bound.
+///
+/// The caller is responsible for the ranges tiling exactly once, in order; a gap,
+/// overlap or reordering silently yields a different digest (it is a CRC, not a
+/// set hash). `verify_reference_ranges_fold_to_the_whole_archive` pins the
+/// contract.
+pub fn verify_reference_range(
+    archive: &std::path::Path,
+    a: u32,
+    b: u32,
+) -> Result<((u32, u64), (u32, u64))> {
+    use crate::compression::paired::CrcWriter;
+
+    let (reader, dir, hdr) = open_ref(archive)?;
+    let mut s1 = CrcWriter {
+        crc: flate2::Crc::new(),
+        bytes: 0,
+    };
+    let mut s2 = CrcWriter {
+        crc: flate2::Crc::new(),
+        bytes: 0,
+    };
+    decode_reference_streaming(
+        archive,
+        reader,
+        &dir,
+        &hdr,
+        &mut RefSink::Two(&mut s1, &mut s2),
+        Some((a, b)),
+    )?;
+    Ok(((s1.crc.sum(), s1.bytes), (s2.crc.sum(), s2.bytes)))
 }
 
 /// Verify a **single-end** reference archive (`archive_type == 4`).
@@ -1434,14 +1512,14 @@ pub(crate) fn verify_reference(
 /// All FASTQ bytes fold into the single `crc32`; `r2_crc32` is `None` (no mate 2).
 ///
 /// **Fast** (`fast == true`): a per-block CRC32 walk with NO reconstruction
-/// (mirrors `verify_reference`'s fast branch) — reports `blocks_verified` with
+/// (mirrors `verify_reference`'s fast branch, on the same shared
+/// `decompress_impl::fast_verify_walk`) — reports `blocks_verified` with
 /// `crc32 == 0` and `r2_crc32 == None`.
 pub(crate) fn verify_reference_single(
     input: &std::path::Path,
     fast: bool,
 ) -> Result<crate::compression::VerifyResult> {
     use crate::cli::{HeaderCompressor, QualityCompressor};
-    use crate::compression::paired::streams;
     use crate::compression::paired::CrcWriter;
     use crate::compression::{VerifyMode, VerifyResult};
 
@@ -1451,99 +1529,35 @@ pub(crate) fn verify_reference_single(
     let num_reads = dir.num_reads as usize;
 
     if fast {
-        let mut blocks_verified: u32 = 0;
-        let mut total_bytes: u64 = 0;
-        // Cross-check that NBitmap and Consensus declare the same base count
-        // (already enforced by the footer validator, but re-asserted here).
-        let mut consensus_bases: Option<u64> = None;
-        let mut nbitmap_bases: Option<u64> = None;
 
-        for e in &dir.entries {
-            // Positioned read of each entry's payload — no whole-archive buffer.
-            let e_bytes = reader.read_entry(e.offset, e.length)?;
-            let (blocks, rc_sum) = match e.role {
-                StreamRole::PackedBacking | StreamRole::NBitmap => {
-                    backing::verify_block_stream_crc(&e_bytes)?
-                }
-                StreamRole::ChunkDecodedSizes => {
-                    // Cross-cutting global written via the shared `write_role_blocks` as ONE
-                    // v5 block frame ([block_len][record_count][crc32][payload]) — NOT the
-                    // reference block-stream the `_` arm reads. Verify that single frame's CRC
-                    // (mirrors `read_chunk_layout`'s parse). Counts as 1 block, no records.
-                    if e_bytes.len() < 12 {
-                        anyhow::bail!("ChunkDecodedSizes entry shorter than 12-byte frame header");
-                    }
-                    let block_len = u32::from_le_bytes(e_bytes[0..4].try_into().unwrap()) as usize;
-                    let record_count = u32::from_le_bytes(e_bytes[4..8].try_into().unwrap());
-                    let crc = u32::from_le_bytes(e_bytes[8..12].try_into().unwrap());
-                    let payload = &e_bytes[12..];
-                    if payload.len() != block_len {
-                        anyhow::bail!(
-                            "ChunkDecodedSizes frame: block_len {block_len} != payload {}",
-                            payload.len()
-                        );
-                    }
-                    crate::compression::bsc::verify_block_frame_crc(crc, record_count, payload)?;
-                    // The frame's record_count == the directory entry's record_count
-                    // (both = num_chunks, set together by `write_role_blocks`); return it
-                    // so the `rc_sum == e.record_count` cross-check below holds.
-                    (1u32, record_count as u64)
-                }
-                StreamRole::ReferenceMeta => {
-                    // [meta_version:1B][digest:8B] then a record block-stream;
-                    // CRC-walk only the block-stream tail.
-                    let stream = e_bytes.get(9..).ok_or_else(|| {
-                        anyhow::anyhow!("ReferenceMeta entry shorter than 9-byte prefix")
-                    })?;
-                    let pls = streams::decode_block_payloads(stream)?;
-                    let rc_sum: u64 = pls.iter().map(|(rc, _)| *rc as u64).sum();
-                    (pls.len() as u32, rc_sum)
-                }
-                _ => {
-                    let pls = streams::decode_block_payloads(&e_bytes)?; // CRC-verifies every block
-                    let rc_sum: u64 = pls.iter().map(|(rc, _)| *rc as u64).sum();
-                    (pls.len() as u32, rc_sum)
-                }
-            };
-            if rc_sum != e.record_count {
-                bail!(
-                    "entry (chunk {}, mate {}, role {:?}) block record_count sum {} != {}",
-                    e.chunk_index,
-                    e.mate,
-                    e.role,
-                    rc_sum,
-                    e.record_count
-                );
-            }
-            match e.role {
-                StreamRole::PackedBacking => consensus_bases = Some(rc_sum),
-                StreamRole::NBitmap => nbitmap_bases = Some(rc_sum),
-                _ => {}
-            }
-            blocks_verified += blocks;
-            total_bytes += e_bytes.len() as u64;
-        }
+        // skip_global = false: reference's globals ARE walked (PackedBacking,
+        // NBitmap, IntervalMap, ReferenceMeta and ChunkDecodedSizes all live at
+        // GLOBAL_SENTINEL and every one is CRC-checked).
+        let stats = crate::compression::decompress_impl::fast_verify_walk(
+            input,
+            &dir,
+            false,
+            &mut reference_decompose,
+        )?;
 
-        if consensus_bases != nbitmap_bases {
-            bail!(
-                "N-bitmap base count {:?} != consensus base count {:?}",
-                nbitmap_bases,
-                consensus_bases
-            );
-        }
+        // No post-walk NBitmap/Consensus base-count comparison: `open_ref_single`
+        // ran `validate_reference_directory_single` (reference/format.rs), which
+        // already proves the two globals' `record_count`s agree.
 
         return Ok(VerifyResult {
             num_reads,
             encoding_type: REFERENCE_REPORTED_ENCODING,
             header_compressor: HeaderCompressor::Columnar,
             quality_compressor: QualityCompressor::Auto,
+            // Reference reports ZERO per-role compressed lengths. Deliberately NOT
+            // populated from `stats.per_role_bytes`: that would move a reported number.
             headers_compressed_len: 0,
             sequences_compressed_len: 0,
             qualities_compressed_len: 0,
             crc32: 0,
             r2_crc32: None,
-            total_bytes,
-            blocks_verified,
+            total_bytes: stats.total_bytes,
+            blocks_verified: stats.blocks_verified,
             mode: VerifyMode::Fast,
             elapsed_secs: started.elapsed().as_secs_f64(),
         });
@@ -1627,6 +1641,13 @@ fn reconstruct_mate(
         None => None,
     };
 
+    // L9 measurement (observational): the seven per-(chunk,mate) column decodes run
+    // strictly serially before the parallel reconstruction. Gated on QZ_REF_TIMING so
+    // the shipped path takes no clock reads.
+    let t_cols = std::env::var_os("QZ_REF_TIMING")
+        .is_some()
+        .then(std::time::Instant::now);
+
     let e_flags = find(StreamRole::MappedFlags)?;
     // `record_count` is untrusted (footer); clamp to usize before it sizes
     // length-N flag/position vectors and the reconstruction loop bound.
@@ -1683,6 +1704,8 @@ fn reconstruct_mate(
         &decode_bsc_role_file(reader, e_eb)?,
         m,
     )?;
+
+    let cols_secs = t_cols.map(|t| t.elapsed().as_secs_f64());
 
     // --- Decode the M mapped positions to (ref_id, ref_pos) genome coords. ---
     let mapped_positions: Vec<(u32, u64)> = if mate == 2 {
@@ -1841,6 +1864,15 @@ fn reconstruct_mate(
         seqs.push(s);
         anchors.push(a);
     }
+
+    if let (Some(cols), Some(t)) = (cols_secs, t_cols) {
+        let total = t.elapsed().as_secs_f64();
+        eprintln!(
+            "[QZ_REF_TIMING] chunk {chunk_index} mate {mate}: seven_column_decodes={cols:.4}s              reconstruct_mate_total={total:.4}s ({:.1}%)",
+            100.0 * cols / total.max(1e-9)
+        );
+    }
+
     Ok((seqs, anchors))
 }
 

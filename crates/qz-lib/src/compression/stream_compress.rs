@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
-use crate::cli::{CompressConfig, HeaderCompressor, QualityCompressor, QualityMode};
+use crate::cli::{CompressConfig, HeaderCompressor, QualityCompressor};
 use crate::compression::chunk_directory::StreamRole;
 use crate::compression::{EncodingType, QualityBinning};
 use crate::compression::compress_impl::ChunkedMode;
@@ -421,7 +421,6 @@ pub(crate) struct ArchivePlan {
     pub use_columnar_headers: bool,
     pub bsc_static: bool,
     pub bsc_block_mb: usize,
-    pub quality_mode: QualityMode,
     /// `None` whenever `use_fqzcomp` (fqzcomp takes raw ASCII, no binning) or
     /// `no_quality` (there is no quality stream to bin at all).
     pub stream_quality_binning: QualityBinning,
@@ -432,6 +431,11 @@ pub(crate) struct ArchivePlan {
     pub rc_canon: bool,
     pub no_quality: bool,
     pub fasta: bool,
+    /// The input's line terminator, re-emitted verbatim on decode. Stamped by
+    /// `run_streaming_compress` from the live reader (the plan is built from the
+    /// first chunk's RECORDS, which no longer carry their terminator), so the
+    /// constructors below just seed the LF default.
+    pub layout: crate::io::TextLayout,
     pub const_seq_len: usize,
     /// Zero whenever `use_fqzcomp` — const-qual framing only applies to the BSC path.
     pub const_qual_len: usize,
@@ -473,7 +477,14 @@ fn build_archive_plan(
     let quality_compressor_used = if use_fqzcomp { QualityCompressor::Fqzcomp } else { QualityCompressor::Bsc };
     let skip_quality_in_stream = no_quality || use_fqzcomp;
     let stream_quality_binning = if use_fqzcomp { QualityBinning::None } else { quality_binning };
-    let const_qual_len = if use_fqzcomp { 0 } else { const_qual_len_detected };
+    // `--config '{"const_lengths": false}'` turns const framing off wholesale. Both
+    // entry points reach this function, so gating here is the only gate needed.
+    let const_seq_len = if args.advanced.const_lengths { const_seq_len } else { 0 };
+    let const_qual_len = if use_fqzcomp || !args.advanced.const_lengths {
+        0
+    } else {
+        const_qual_len_detected
+    };
     let encoding_type = if is_ultra { EncodingType::UltraBigBlock }
         else if rc_canon { EncodingType::RcCanon }
         else if sequence_hints { EncodingType::RawWithHints }
@@ -488,13 +499,13 @@ fn build_archive_plan(
         use_columnar_headers: args.advanced.header_compressor == HeaderCompressor::Columnar,
         bsc_static: args.advanced.bsc_static,
         bsc_block_mb,
-        quality_mode,
         stream_quality_binning,
         skip_quality_in_stream,
         sequence_hints,
         rc_canon,
         no_quality,
         fasta: args.fasta,
+        layout: crate::io::TextLayout::default(), // stamped in run_streaming_compress
         const_seq_len,
         const_qual_len,
         quality_ctx_block_size,
@@ -510,7 +521,8 @@ pub(super) fn resolve_archive_plan(
     first_chunk: &[crate::io::FastqRecord],
 ) -> Result<ArchivePlan> {
     let resolved = super::resolve_quality_compressor(
-        args.advanced.quality_compressor, first_chunk.len(), args.quality_mode, args.no_quality, false);
+        args.advanced.quality_compressor, first_chunk.len(), args.quality_mode, args.no_quality, false,
+        super::chunk_has_empty_quality(first_chunk));
     let use_fqzcomp = resolved == QualityCompressor::Fqzcomp;
     let (s, q) = super::detect_const_lengths(first_chunk, args.no_quality);
     Ok(build_archive_plan(args, mode, use_fqzcomp, s, q))
@@ -546,13 +558,13 @@ pub(crate) fn paired_mate_plan(args: &CompressConfig, resolved_quality: QualityC
         use_columnar_headers: true, // paired headers are ALWAYS columnar (BSC headers rejected)
         bsc_static: false,
         bsc_block_mb: args.advanced.bsc_block_size_mb,
-        quality_mode: args.quality_mode,
         stream_quality_binning: QualityBinning::None,
         skip_quality_in_stream: args.no_quality || use_fqzcomp,
         sequence_hints: false,
         rc_canon: false,
         no_quality: args.no_quality,
         fasta: false,
+        layout: crate::io::TextLayout::default(),
         const_seq_len: 0,
         const_qual_len: 0,
         quality_ctx_block_size: args.advanced.quality_ctx_block_size,
@@ -562,29 +574,48 @@ pub(crate) fn paired_mate_plan(args: &CompressConfig, resolved_quality: QualityC
     }
 }
 
-/// Compress worker-pool size. The pool **follows the thread setting** (`-t`) — the
-/// user's parallelism / RAM dial — because peak RSS scales with the pool's working set
-/// (≈ workers × block × ~7 libsais workspace) and is constant in read count. A memory
-/// safety budget caps the count so a huge `-t` on a RAM-constrained box (or a large
-/// configured block size) can't OOM; peak RSS grows sublinearly as completed blocks free
-/// their workspace, so for the default ~25 MiB block `threads` binds up to ~45 (the
-/// single-socket bandwidth plateau — more workers buy no speed).
+/// Compress worker-pool size for every mode except ultra. The pool **follows the thread
+/// setting** (`-t`) — the user's parallelism / RAM dial — because peak RSS scales with
+/// the pool's working set (≈ workers × block × ~7 libsais workspace) and is constant in
+/// read count. A memory safety budget caps the count so a huge `-t` on a RAM-constrained
+/// box (or a large configured block size) can't OOM; peak RSS grows sublinearly as
+/// completed blocks free their workspace, so for the default ~25 MiB block `threads`
+/// binds up to ~45 (the single-socket bandwidth plateau — more workers buy no speed).
 ///
-/// **Ultra** is special: its big blocks (188–750 MiB) parallelise INTERNALLY via libbsc
-/// OpenMP MT-BWT, and running concurrent forward-BWTs on big blocks blows up libsais
-/// memory (see `finding_ultra_mt_bwt_big_blocks`). So ultra always runs ONE block at a
-/// time and lets the internal MT use the cores — regardless of `-t`.
-///
-/// The orchestrator's `QZ_COMPRESS_WORKERS` env var overrides the result entirely.
-pub(crate) fn compress_worker_count(threads: usize, block_bytes: usize, is_ultra: bool) -> usize {
-    if is_ultra {
-        return 1;
-    }
+/// Ultra does not come through here. `ultra.rs` resolves how many big blocks it
+/// compresses at once and carries that number in `ChunkedMode::Ultra`; see
+/// `worker_pool_size`.
+pub(crate) fn compress_worker_count(threads: usize, block_bytes: usize) -> usize {
     const SAFETY_BUDGET: usize = 8 * 1024 * 1024 * 1024; // generous; only binds at huge -t / big blocks
     const WORKSPACE_FACTOR: usize = 7;
     let per_block = block_bytes.saturating_mul(WORKSPACE_FACTOR).max(1);
     let budget_cap = (SAFETY_BUDGET / per_block).max(1);
     threads.clamp(1, budget_cap)
+}
+
+/// The compress worker-pool size for one single-end run. This is the ONE place that
+/// decides it; its result goes straight into the queue depth and the worker spawn.
+///
+/// - **Ultra:** `ultra_blocks`, the count `ultra::fit_blocks` fitted to this input's
+///   first chunk under the memory limit. Each worker may hold one big block inside
+///   libbsc's 12-thread coder, so this number bounds both the OpenMP thread total and the
+///   libsais memory. `env_override` (`QZ_COMPRESS_WORKERS`) can LOWER it and can never
+///   raise it: raising it is the unbounded-concurrency memory hazard on big blocks.
+/// - **Everything else** (`ultra_blocks` is `None`): the override if given (a
+///   tuning/benchmarking dial that replaces the count), else `compress_worker_count`.
+pub(super) fn worker_pool_size(
+    ultra_blocks: Option<usize>,
+    env_override: Option<usize>,
+    threads: usize,
+    block_bytes: usize,
+) -> usize {
+    match ultra_blocks {
+        Some(fitted) => {
+            let fitted = fitted.max(1);
+            env_override.map_or(fitted, |n| n.clamp(1, fitted))
+        }
+        None => env_override.unwrap_or_else(|| compress_worker_count(threads, block_bytes)),
+    }
 }
 
 /// Shared test fixture: a default-config plan. NOTE the empty `first_chunk` ⇒
@@ -597,19 +628,36 @@ pub(crate) fn tests_plan_default() -> ArchivePlan {
     resolve_archive_plan(&CompressConfig::default(), ChunkedMode::Default, &[]).unwrap()
 }
 
-/// Quality stager. fqz mode buffers ≤cap owned quality strings and flushes a fqz
-/// job every `cap` records (chunk-relative; reset at chunk boundary) — matching
-/// fqz_record_capped_blocks' par_chunks(cap). BSC mode delegates to a
+/// Raw-quality byte cap per staged fqz block, IN ADDITION to the record-count cap.
+///
+/// A fqz quality block must decode within the per-block size limit the decoder
+/// enforces (`BSC_MAX_BLOCK_LEN` = 64 MiB + 4 KiB). The record-count cap alone
+/// (`quality_ctx_block_size`, default 500K) does NOT bound the block's on-disk size:
+/// long reads (Nanopore/PacBio) or high-entropy quality make a 500K-record block's
+/// fqzcomp blob exceed the limit, producing an archive that fails its own
+/// decompress/verify — silent data loss. Flushing whenever the block's RAW quality
+/// bytes reach this cap keeps the compressed blob under the decode limit for any
+/// realistic quality (fqzcomp is an entropy coder: its output never materially
+/// exceeds the input, so ~76 MiB raw stays well under 64 MiB compressed at any real
+/// quality ratio ≥ ~1.2). 76 MiB sits just above a 500K-record block of ≤151 bp
+/// reads (~72 MiB), so the common short-read case is unchanged (the record cap fires
+/// first) and only larger raw blocks split. `compress_job` asserts the resulting
+/// blob is under the decode limit as a hard backstop.
+pub(crate) const FQZ_RAW_STAGE_CAP: usize = 76 * 1024 * 1024;
+
+/// Quality stager. fqz mode buffers owned quality strings and flushes a fqz job when
+/// EITHER `cap` records OR `FQZ_RAW_STAGE_CAP` raw quality bytes accumulate
+/// (chunk-relative; reset at chunk boundary). BSC mode delegates to a
 /// SeqQualHeaderStager over framed quality bytes.
 pub(crate) enum QualStager {
-    Fqz { cap: usize, mate: u8, buf: Vec<Vec<u8>>, next_block_idx: u32 },
+    Fqz { cap: usize, mate: u8, buf: Vec<Vec<u8>>, next_block_idx: u32, raw_bytes: usize },
     Bsc(SeqQualHeaderStager),
     None, // no_quality
 }
 
 impl QualStager {
     pub(crate) fn fqz(cap: usize, mate: u8) -> Self {
-        QualStager::Fqz { cap: cap.max(1), mate, buf: Vec::new(), next_block_idx: 0 }
+        QualStager::Fqz { cap: cap.max(1), mate, buf: Vec::new(), next_block_idx: 0, raw_bytes: 0 }
     }
     pub(crate) fn bsc(mate: u8, target: usize) -> Self {
         QualStager::Bsc(SeqQualHeaderStager::new(StreamRole::Qual, mate, target))
@@ -624,10 +672,15 @@ impl QualStager {
             "stage_fqz called on a non-Fqz QualStager — the producer must route quality \
              by variant (Fqz→stage_fqz, Bsc→bsc_stager, None→skip)"
         );
-        if let QualStager::Fqz { cap, mate, buf, next_block_idx } = self {
+        if let QualStager::Fqz { cap, mate, buf, next_block_idx, raw_bytes } = self {
             buf.push(qual.to_vec());
-            if buf.len() == *cap {
+            *raw_bytes += qual.len();
+            // Flush on EITHER the record-count cap OR the raw-byte cap, whichever is
+            // hit first. The byte cap bounds the compressed blob so it always decodes
+            // within the per-block size limit (see FQZ_RAW_STAGE_CAP).
+            if buf.len() == *cap || *raw_bytes >= FQZ_RAW_STAGE_CAP {
                 let quals = std::mem::take(buf);
+                *raw_bytes = 0;
                 let block_idx = *next_block_idx; *next_block_idx += 1;
                 return Some(RawFqzBlock { chunk_index, mate: *mate, block_idx, quals });
             }
@@ -642,8 +695,9 @@ impl QualStager {
             matches!(self, QualStager::Fqz { .. }),
             "flush_fqz called on a non-Fqz QualStager"
         );
-        if let QualStager::Fqz { mate, buf, next_block_idx, .. } = self && !buf.is_empty() {
+        if let QualStager::Fqz { mate, buf, next_block_idx, raw_bytes, .. } = self && !buf.is_empty() {
             let quals = std::mem::take(buf);
+            *raw_bytes = 0;
             let block_idx = *next_block_idx; *next_block_idx += 1;
             return Some(RawFqzBlock { chunk_index, mate: *mate, block_idx, quals });
         }
@@ -661,7 +715,7 @@ impl QualStager {
 
     pub(crate) fn reset_for_next_chunk(&mut self) {
         match self {
-            QualStager::Fqz { next_block_idx, .. } => *next_block_idx = 0,
+            QualStager::Fqz { next_block_idx, raw_bytes, .. } => { *next_block_idx = 0; *raw_bytes = 0; }
             QualStager::Bsc(s) => s.reset_for_next_chunk(),
             QualStager::None => {}
         }
@@ -696,6 +750,23 @@ pub(crate) fn compress_job(job: CompressJob, plan: &ArchivePlan) -> Result<JobOu
         CompressJob::Fqz(f) => {
             let quals: Vec<&[u8]> = f.quals.iter().map(|q| q.as_slice()).collect();
             let blob = super::codecs::compress_qualities_fqzcomp_quals(&quals)?;
+            // Backstop: the decoder rejects any block whose payload exceeds the
+            // per-block size limit for this archive's encoding type. The raw-byte
+            // staging cap (FQZ_RAW_STAGE_CAP) keeps the blob well under that limit for
+            // any realistic quality, so this never fires on real data — but if it
+            // ever did (e.g. near-random quality that fqzcomp can't compress), fail
+            // the compress LOUDLY here rather than ship an archive that fails its own
+            // decompress/verify (silent data loss).
+            let (max_block_len, _) =
+                super::decompress_impl::decode_block_bounds(plan.encoding_type);
+            if blob.len() > max_block_len {
+                anyhow::bail!(
+                    "fqzcomp quality block of {} records compressed to {} B, exceeding the \
+                     {} B per-block decode limit. This should not happen for real quality data \
+                     (please report it); the archive would otherwise fail its own decompress.",
+                    f.quals.len(), blob.len(), max_block_len
+                );
+            }
             Ok(JobOutput::Blocks(vec![BlockResult { chunk_index: f.chunk_index, mate: f.mate,
                 role: StreamRole::Qual, block_idx: f.block_idx,
                 record_count: f.quals.len() as u32, compressed: blob }]))
@@ -1105,6 +1176,26 @@ mod qual_tests {
         assert_eq!(want, got, "fqz stager+compress must be byte-identical to fqz_record_capped_blocks");
     }
 
+    /// The raw-byte cap flushes a block once its quality bytes reach
+    /// FQZ_RAW_STAGE_CAP, even far below the record cap — so long reads / high-entropy
+    /// quality can't build a single block whose fqz blob exceeds the per-block decode
+    /// limit (which would make the archive fail its own decompress).
+    #[test]
+    fn fqz_stager_flushes_on_raw_byte_cap() {
+        let mut st = QualStager::fqz(500_000, 0); // huge record cap: byte cap must fire first
+        let big = vec![b'I'; 40 * 1024 * 1024]; // 40 MiB of quality per record
+        assert!(
+            st.stage_fqz(0, &big).is_none(),
+            "one 40 MiB record is under the 76 MiB byte cap"
+        );
+        let job = st
+            .stage_fqz(0, &big)
+            .expect("two 40 MiB records exceed FQZ_RAW_STAGE_CAP → the block flushes");
+        assert_eq!(job.quals.len(), 2, "the flushed block holds both staged records");
+        // The raw-byte counter resets: staging resumes from empty for the next block.
+        assert!(st.stage_fqz(0, &vec![b'I'; 1024]).is_none());
+    }
+
     #[test]
     fn bsc_stager_accessor() {
         assert!(QualStager::bsc(0, 1 << 20).bsc_stager().is_some());
@@ -1181,7 +1272,8 @@ mod plan_tests {
             bsc_block_mb: 188,
             chunk_records: 4_000_000,
             quality_sub_block: 500_000,
-            compress_window: 2,
+            max_blocks: 2,
+            memory_limit: u64::MAX,
         };
         let plan = resolve_archive_plan(&cfg, mode, &[]).unwrap();
         assert_eq!(plan.encoding_type, EncodingType::UltraBigBlock.to_u8());
@@ -1203,31 +1295,55 @@ mod plan_tests {
 
 #[cfg(test)]
 mod worker_count_tests {
-    use super::compress_worker_count;
+    use super::{compress_worker_count, worker_pool_size};
+    const MIB: usize = 1024 * 1024;
 
     /// Default (25 MiB) block: the pool FOLLOWS the thread setting, capped by the 8 GiB
     /// safety budget at ~45 (8 GiB / (7 × 25 MiB) = 46) so a huge -t can't OOM.
     #[test]
     fn default_block_follows_threads_to_budget_cap() {
-        assert_eq!(compress_worker_count(8, 25 * 1024 * 1024, false), 8); // follows -t
-        assert_eq!(compress_worker_count(32, 25 * 1024 * 1024, false), 32); // follows -t
+        assert_eq!(compress_worker_count(8, 25 * MIB), 8); // follows -t
+        assert_eq!(compress_worker_count(32, 25 * MIB), 32); // follows -t
         // 8 GiB / (7 × 25 MiB) = 46 → the safety cap binds above ~46 threads.
-        assert_eq!(compress_worker_count(72, 25 * 1024 * 1024, false), 46);
-    }
-
-    /// Ultra runs ONE block at a time regardless of -t (concurrent forward-BWT on big
-    /// blocks blows up libsais memory; the block parallelises internally via OpenMP).
-    #[test]
-    fn ultra_is_single_worker_regardless_of_threads() {
-        assert_eq!(compress_worker_count(72, 750 * 1024 * 1024, true), 1);
-        assert_eq!(compress_worker_count(72, 188 * 1024 * 1024, true), 1);
-        assert_eq!(compress_worker_count(8, 188 * 1024 * 1024, true), 1);
+        assert_eq!(compress_worker_count(72, 25 * MIB), 46);
     }
 
     /// The safety budget binds for a large configured (non-ultra) block size: a 512 MiB
     /// block ⇒ 8 GiB / (7 × 512 MiB) = 2 workers even with 72 threads.
     #[test]
     fn large_block_size_hits_safety_budget() {
-        assert_eq!(compress_worker_count(72, 512 * 1024 * 1024, false), 2);
+        assert_eq!(compress_worker_count(72, 512 * MIB), 2);
+    }
+
+    /// Ultra's pool is exactly the count `ultra::fit_blocks` fitted: not `-t`, and not the
+    /// 8 GiB budget rule (which gives 6 for a 188 MiB block at 72 threads).
+    #[test]
+    fn ultra_pool_is_the_fitted_block_count() {
+        for n in [1usize, 2, 3, 6] {
+            assert_eq!(worker_pool_size(Some(n), None, 72, 188 * MIB), n);
+            assert_eq!(worker_pool_size(Some(n), None, 4, 188 * MIB), n);
+        }
+        // A zero from a library caller still runs: one worker.
+        assert_eq!(worker_pool_size(Some(0), None, 72, 188 * MIB), 1);
+    }
+
+    /// `QZ_COMPRESS_WORKERS` may LOWER ultra's count and can never raise it. Raising it
+    /// is the unbounded-concurrency memory hazard on big blocks.
+    #[test]
+    fn ultra_override_only_lowers() {
+        assert_eq!(worker_pool_size(Some(6), Some(1), 72, 188 * MIB), 1);
+        assert_eq!(worker_pool_size(Some(6), Some(4), 72, 188 * MIB), 4);
+        assert_eq!(worker_pool_size(Some(6), Some(6), 72, 188 * MIB), 6);
+        assert_eq!(worker_pool_size(Some(6), Some(48), 72, 188 * MIB), 6);
+        assert_eq!(worker_pool_size(Some(1), Some(48), 72, 188 * MIB), 1);
+    }
+
+    /// Every other mode keeps the override as a full replacement (the tuning dial it
+    /// has always been), and falls back to `compress_worker_count` without it.
+    #[test]
+    fn default_mode_override_replaces_the_count() {
+        assert_eq!(worker_pool_size(None, Some(3), 72, 25 * MIB), 3);
+        assert_eq!(worker_pool_size(None, Some(60), 72, 25 * MIB), 60);
+        assert_eq!(worker_pool_size(None, None, 72, 25 * MIB), 46);
     }
 }

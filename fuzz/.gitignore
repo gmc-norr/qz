@@ -1,0 +1,10 @@
+target
+corpus
+artifacts
+coverage
+
+# The repository root .gitignore carries a blanket `*.qz` (it exists to keep stray
+# test archives out of the tree). The committed fuzz seeds ARE qz archives and are
+# the deliberate exception: without this line `fuzz/seeds/qz_*/*.qz` is silently
+# dropped from every `git add` and the qz targets ship unseeded.
+!seeds/**

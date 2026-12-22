@@ -9,6 +9,7 @@ use anyhow::Result;
 use std::io::Write as _;
 
 use crate::cli::CompressConfig;
+use crate::compression::ArchiveKind;
 use crate::compression::bsc;
 use crate::compression::chunk_directory::{
     ChunkDirEntry, ChunkDirectory, GLOBAL_SENTINEL,
@@ -364,13 +365,14 @@ fn zstd_workers_from_threads(threads: usize, concurrent_lanes: u32) -> u32 {
 }
 
 /// Assemble the raw ClusterMeta payload (pre-BSC):
-/// version(1) | archive_kind(1) | level(1) | reserved(1) | nreads(8, u64 LE) |
-/// checksum(16, u128 LE) = 28 bytes. `kind` is 0 = single-end, 1 = paired.
+/// version(1) | reserved(1) | level(1) | reserved(1) | nreads(8, u64 LE) |
+/// checksum(16, u128 LE) = 28 bytes. Byte 1 held `kind` before version 2; the
+/// kind now lives in the front header's `archive_type` (3 = single, 5 = paired).
 /// Mirrors `ClusterMeta::from_bytes` exactly.
-fn cluster_meta_bytes(kind: u8, level: i32, nreads: u64, checksum: u128) -> Vec<u8> {
+fn cluster_meta_bytes(level: i32, nreads: u64, checksum: u128) -> Vec<u8> {
     let mut meta = Vec::with_capacity(28);
-    meta.push(1u8); // version
-    meta.push(kind);
+    meta.push(crate::compression::cluster::decode::CLUSTER_META_VERSION);
+    meta.push(0u8); // reserved (was `kind`)
     meta.push(level as u8);
     meta.push(0u8); // reserved
     meta.extend_from_slice(&nreads.to_le_bytes()); // 8 bytes, u64 LE
@@ -398,7 +400,8 @@ pub(crate) fn compress_cluster(cfg: &CompressConfig) -> Result<()> {
     let file = std::fs::File::create(&cfg.output)?;
     let mut out = std::io::BufWriter::new(file);
 
-    // Write front header: version=5, archive_type=3, encoding_type=11.
+    // Write front header: version=5, archive_type = ClusterSingle, encoding_type=11.
+    let layout = crate::io::peek_text_layout(&cfg.input[0], false)?;
     let mut cur: u64 = write_v5_archive_header(
         &mut out,
         11, // EncodingType::ClusterReorder
@@ -406,9 +409,11 @@ pub(crate) fn compress_cluster(cfg: &CompressConfig) -> Result<()> {
         QualityCompressor::Fqzcomp,
         HeaderCompressor::Columnar,
         false,
+        false, // cluster rejects --fasta and --no-quality
         0, // const_seq_len = 0 (variable)
         0, // const_qual_len = 0 (variable)
-        3, // archive_type = 3 (cluster)
+        ArchiveKind::ClusterSingle.wire(),
+        layout,
     )? as u64;
 
     // ── Streaming sort → chunk accumulation ──────────────────────────────────
@@ -423,7 +428,7 @@ pub(crate) fn compress_cluster(cfg: &CompressConfig) -> Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(2_000_000_000usize);
 
-    let (checksum, nreads) = cluster_sort_single(&cfg.input[0], &cfg.working_dir, |r| {
+    let (checksum, nreads, final_terminator_len) = cluster_sort_single(&cfg.input[0], &cfg.working_dir, |r| {
         chunk_seq_bytes += r.canon_seq.len();
         chunk.push(r);
         if chunk_seq_bytes >= target {
@@ -443,7 +448,7 @@ pub(crate) fn compress_cluster(cfg: &CompressConfig) -> Result<()> {
     }
 
     // ── ClusterMeta global (GLOBAL_SENTINEL, codec 1) ─────────────────────────
-    let meta = cluster_meta_bytes(0, level, nreads, checksum); // 0 = single-end
+    let meta = cluster_meta_bytes(level, nreads, checksum); // single-end
     let meta_payload = bsc::compress_parallel(&meta)?;
     emit_block(
         &mut out,
@@ -458,16 +463,23 @@ pub(crate) fn compress_cluster(cfg: &CompressConfig) -> Result<()> {
     )?;
 
     // ── Footer + locator ──────────────────────────────────────────────────────
-    let dir = ChunkDirectory { num_reads: nreads, num_chunks, entries };
+    let dir = ChunkDirectory {
+        // Cluster compresses quality with fqzcomp, so its input is never FASTA.
+        fasta_wrap_width: 0,
+        fasta_max_line: 0, // cluster rejects --fasta
+        final_terminator_len, num_reads: nreads, num_chunks, entries };
     // Encode self-check: validate the directory we are about to write.
     let self_check_meta = crate::compression::cluster::decode::ClusterMeta {
-        version: 1,
-        kind: 0,
+        version: crate::compression::cluster::decode::CLUSTER_META_VERSION,
         level: level as u8,
         nreads,
         checksum,
     };
-    crate::compression::cluster::decode::validate_cluster_directory(&dir, &self_check_meta)?;
+    crate::compression::cluster::decode::validate_cluster_directory(
+        &dir,
+        &self_check_meta,
+        false, // single-end
+    )?;
     crate::compression::chunk_directory::write_footer_and_locator(&mut out, &dir)?;
     out.flush()?;
     Ok(())
@@ -478,7 +490,7 @@ pub(crate) fn compress_cluster(cfg: &CompressConfig) -> Result<()> {
 /// Encode pipeline for paired-end cluster mode.
 ///
 /// Mirrors `compress_cluster` structurally.  R1 blocks are tagged mate 1,
-/// R2 blocks mate 2.  `ClusterMeta` carries `archive_kind = 1` (paired) and
+/// R2 blocks mate 2.  The front header carries `archive_type = 5` (paired) and
 /// `total_reads = n_pairs`.  Writes directly to `cfg.output` (caller already
 /// placed a `.tmp` path there and owns the atomic rename on success); does NOT
 /// create its own temp file.
@@ -496,7 +508,8 @@ pub(crate) fn compress_cluster_paired(cfg: &CompressConfig) -> Result<()> {
     let file = std::fs::File::create(&cfg.output)?;
     let mut out = std::io::BufWriter::new(file);
 
-    // Write front header: version=5, archive_type=3, encoding_type=11.
+    // Write front header: version=5, archive_type = ClusterPaired, encoding_type=11.
+    let layout = crate::io::peek_text_layout(&cfg.input[0], false)?;
     let mut cur: u64 = write_v5_archive_header(
         &mut out,
         11, // EncodingType::ClusterReorder
@@ -504,9 +517,11 @@ pub(crate) fn compress_cluster_paired(cfg: &CompressConfig) -> Result<()> {
         QualityCompressor::Fqzcomp,
         HeaderCompressor::Columnar,
         false,
+        false, // cluster rejects --fasta and --no-quality
         0, // const_seq_len = 0 (variable)
         0, // const_qual_len = 0 (variable)
-        3, // archive_type = 3 (cluster)
+        ArchiveKind::ClusterPaired.wire(),
+        layout,
     )? as u64;
 
     // 2 GB default chunk; QZ_CLUSTER_CHUNK_BYTES overrides for testing.
@@ -532,9 +547,9 @@ pub(crate) fn compress_cluster_paired(cfg: &CompressConfig) -> Result<()> {
     type ChunkMsg = (u32, ChunkArenas, ChunkArenas);
     let header_len = cur;
     let out_ref = &mut out;
-    let (checksum, n_pairs, cur_after, dir_entries, flush_total, flush_count) =
+    let (checksum, n_pairs, final_terminator_len, cur_after, dir_entries, flush_total, flush_count) =
         std::thread::scope(
-            |s| -> Result<(u128, u64, u64, Vec<ChunkDirEntry>, std::time::Duration, u32)> {
+            |s| -> Result<(u128, u64, [u8; 2], u64, Vec<ChunkDirEntry>, std::time::Duration, u32)> {
                 let (tx, rx) = std::sync::mpsc::sync_channel::<ChunkMsg>(1);
                 let writer = s.spawn(
                     move || -> Result<(u64, Vec<ChunkDirEntry>, std::time::Duration, u32)> {
@@ -558,8 +573,8 @@ pub(crate) fn compress_cluster_paired(cfg: &CompressConfig) -> Result<()> {
                 let mut chunk_seq_bytes: usize = 0;
                 let mut num_chunks: u32 = 0;
                 let tx_cb = tx.clone();
-                let producer_res: Result<(u128, u64)> = (|| {
-                    let (checksum, n_pairs) = cluster_sort_paired(
+                let producer_res: Result<(u128, u64, [u8; 2])> = (|| {
+                    let (checksum, n_pairs, final_terminator_len) = cluster_sort_paired(
                         &cfg.input[0],
                         &cfg.input[1],
                         &cfg.working_dir,
@@ -588,7 +603,7 @@ pub(crate) fn compress_cluster_paired(cfg: &CompressConfig) -> Result<()> {
                             .send((num_chunks, r1a, r2a))
                             .map_err(|_| anyhow::anyhow!("cluster flush stage terminated"))?;
                     }
-                    Ok((checksum, n_pairs))
+                    Ok((checksum, n_pairs, final_terminator_len))
                 })();
                 // Close the channel so the writer's `rx.recv()` returns Err and the loop
                 // terminates. The writer captures only `rx` (never a sender), so `tx` and
@@ -600,8 +615,8 @@ pub(crate) fn compress_cluster_paired(cfg: &CompressConfig) -> Result<()> {
                     Ok(r) => r?,
                     Err(_) => anyhow::bail!("cluster flush thread panicked"),
                 };
-                let (checksum, n_pairs) = producer_res?;
-                Ok((checksum, n_pairs, cur_after, entries, flush_total, flush_count))
+                let (checksum, n_pairs, final_terminator_len) = producer_res?;
+                Ok((checksum, n_pairs, final_terminator_len, cur_after, entries, flush_total, flush_count))
             },
         )?;
     cur = cur_after;
@@ -609,7 +624,7 @@ pub(crate) fn compress_cluster_paired(cfg: &CompressConfig) -> Result<()> {
     let num_chunks = flush_count;
 
     // ── ClusterMeta global (GLOBAL_SENTINEL, codec 1, mate 0) ────────────────
-    let meta = cluster_meta_bytes(1, level, n_pairs, checksum); // 1 = paired
+    let meta = cluster_meta_bytes(level, n_pairs, checksum); // paired
     let meta_payload = bsc::compress_parallel(&meta)?;
     emit_block(
         &mut out,
@@ -624,16 +639,23 @@ pub(crate) fn compress_cluster_paired(cfg: &CompressConfig) -> Result<()> {
     )?;
 
     // ── Footer + locator ──────────────────────────────────────────────────────
-    let dir = ChunkDirectory { num_reads: n_pairs, num_chunks, entries };
+    let dir = ChunkDirectory {
+        // Cluster compresses quality with fqzcomp, so its input is never FASTA.
+        fasta_wrap_width: 0,
+        fasta_max_line: 0, // cluster rejects --fasta
+        final_terminator_len, num_reads: n_pairs, num_chunks, entries };
     // Encode self-check: validate the directory we are about to write.
     let self_check_meta = crate::compression::cluster::decode::ClusterMeta {
-        version: 1,
-        kind: 1,
+        version: crate::compression::cluster::decode::CLUSTER_META_VERSION,
         level: level as u8,
         nreads: n_pairs,
         checksum,
     };
-    crate::compression::cluster::decode::validate_cluster_directory(&dir, &self_check_meta)?;
+    crate::compression::cluster::decode::validate_cluster_directory(
+        &dir,
+        &self_check_meta,
+        true, // paired
+    )?;
     crate::compression::chunk_directory::write_footer_and_locator(&mut out, &dir)?;
     out.flush()?;
 
@@ -689,6 +711,23 @@ mod tests {
     }
 
     #[test]
+    fn cluster_meta_bytes_is_28_bytes_v2_with_byte_1_reserved() {
+        use crate::compression::cluster::decode::CLUSTER_META_VERSION;
+        let bytes = super::cluster_meta_bytes(16, 12_345, 0xDEAD_BEEF_CAFE_F00D_u128);
+        assert_eq!(bytes.len(), 28, "the blob must stay 28 bytes; no offset may move");
+        assert_eq!(bytes[0], CLUSTER_META_VERSION, "version byte");
+        assert_eq!(bytes[0], 2, "version 2 is what rejects pre-change archives");
+        assert_eq!(bytes[1], 0, "byte 1 is reserved (was `kind`) and must be written 0");
+        assert_eq!(bytes[3], 0, "byte 3 was already reserved");
+        // Offsets unchanged: nreads at 4..12, checksum at 12..28.
+        assert_eq!(u64::from_le_bytes(bytes[4..12].try_into().unwrap()), 12_345);
+        assert_eq!(
+            u128::from_le_bytes(bytes[12..28].try_into().unwrap()),
+            0xDEAD_BEEF_CAFE_F00D_u128
+        );
+    }
+
+    #[test]
     fn compress_cluster_writes_parseable_v5() {
         let dir = tempfile::tempdir().unwrap();
         let fq = dir.path().join("in.fastq");
@@ -725,9 +764,9 @@ mod tests {
         };
         compress_cluster_paired(&cfg).unwrap();
         let bytes = std::fs::read(&out).unwrap();
-        assert_eq!(bytes[3], 3, "archive_type byte must be 3 (cluster)");
+        assert_eq!(bytes[3], 5, "archive_type byte must be 5 (paired cluster)");
         let hdr = crate::compression::FixedHeader::parse_v5(&bytes).unwrap();
-        assert_eq!(hdr.archive_type, 3);
+        assert_eq!(hdr.archive_type, 5);
         // footer must carry mate-1 AND mate-2 entries
         let header_end = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as u64;
         let d = crate::compression::chunk_directory::read_v5_footer(&out, header_end).unwrap();

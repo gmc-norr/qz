@@ -39,6 +39,8 @@ pub(crate) use decode::decode_reference_range;
 pub(crate) use decode::decode_reference_range_single;
 pub(crate) use decode::verify_reference;
 pub(crate) use decode::verify_reference_single;
+pub use decode::reference_deep_verify_result;
+pub use decode::verify_reference_range;
 pub(crate) use encode::reject_unsupported;
 // Reference encode pieces shared with the streaming entry point (`stream.rs`).
 pub(crate) use encode::Placed;

@@ -22,7 +22,14 @@ anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde_json.workspace = true
-mimalloc = "0.1.50"
+# `no_thp`: stop mimalloc from marking its 1 GiB arenas MADV_HUGEPAGE. With the mark,
+# each first touch of arena memory makes the kernel try to assemble a 2 MiB page on the
+# spot; on a machine whose memory is fragmented the attempt fails and the thread stalls
+# in compaction. The feature only removes the request, so the system's own huge-page
+# policy still applies. It is set on every crate that declares mimalloc, because cargo
+# unifies features per build and a partial setting would depend on which packages are
+# built together. Guarded by `allocator_does_not_advise_huge_pages` in src/main.rs.
+mimalloc = { version = "0.1.50", features = ["no_thp"] }
 libc.workspace = true
 tempfile.workspace = true
 memchr = "2"
@@ -32,6 +39,11 @@ assert_cmd = "2"
 predicates = "3"
 tempfile.workspace = true
 flate2.workspace = true
+# Test-only, std-only, workspace path dep: the shared roundtrip oracle. Cluster
+# modes drop record order by design, so a cluster decode is asserted against the
+# ORIGINAL input at `Fidelity::RecordMultiset` — `qz verify` shares the decode path
+# and would agree with its own bug.
+roundtrip-oracle.workspace = true
 
 [lints]
 workspace = true

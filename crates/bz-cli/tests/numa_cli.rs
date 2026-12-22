@@ -66,6 +66,15 @@ fn bz() -> Command {
 }
 
 #[test]
+// The forced-shard hook (`QZ_NUMA_FORCE_WORKERS`) is `debug_assertions`-gated in
+// `numa-core`'s `runtime::test_hook`, so a `--release` build compiles it out: no workers
+// spawn, no spawn-log is written, and this would fail on an unrelated missing-file unwrap
+// rather than on anything it is testing. Skip it there, exactly as the qz-cli NUMA tests
+// do. Run it with plain `cargo test` (debug), which is where it is meant to run.
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "forced-shard hook is debug-only; release compiles it out"
+)]
 fn forced_shard_decode_matches_in_process() {
     let temp = TempDir::new().unwrap();
     let p = temp.path();
@@ -120,6 +129,15 @@ fn forced_shard_decode_matches_in_process() {
 }
 
 #[test]
+// The forced-shard hook (`QZ_NUMA_FORCE_WORKERS`) is `debug_assertions`-gated in
+// `numa-core`'s `runtime::test_hook`, so a `--release` build compiles it out: no workers
+// spawn, no spawn-log is written, and this would fail on an unrelated missing-file unwrap
+// rather than on anything it is testing. Skip it there, exactly as the qz-cli NUMA tests
+// do. Run it with plain `cargo test` (debug), which is where it is meant to run.
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "forced-shard hook is debug-only; release compiles it out"
+)]
 fn forced_shard_compress_matches_in_process() {
     let temp = TempDir::new().unwrap();
     let p = temp.path();
@@ -192,6 +210,15 @@ fn forced_shard_compress_matches_in_process() {
 /// would either drop records (inflate mismatch) or, with the `expected_records` guard,
 /// fail the worker outright (compress would not `.success()`).
 #[test]
+// The forced-shard hook (`QZ_NUMA_FORCE_WORKERS`) is `debug_assertions`-gated in
+// `numa-core`'s `runtime::test_hook`, so a `--release` build compiles it out: no workers
+// spawn, no spawn-log is written, and this would fail on an unrelated missing-file unwrap
+// rather than on anything it is testing. Skip it there, exactly as the qz-cli NUMA tests
+// do. Run it with plain `cargo test` (debug), which is where it is meant to run.
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "forced-shard hook is debug-only; release compiles it out"
+)]
 fn forced_shard_compress_auto_level_roundtrips() {
     let temp = TempDir::new().unwrap();
     let p = temp.path();
@@ -235,4 +262,55 @@ fn forced_shard_compress_auto_level_roundtrips() {
         inflate_bam(&shard_bam),
         "auto-level forced-shard compress did not round-trip the original records losslessly"
     );
+}
+
+/// The in-process decode ends with `total_written != header.num_records => bail`. The
+/// sharded path had no whole-archive equivalent: each worker only checks its OWN range
+/// against the chunk table, and that table comes from the very chunk headers it is
+/// validating — self-consistency, not an oracle. So a header/chunk-table disagreement
+/// decoded to a short output and exited 0.
+///
+/// Tamper `num_records` (u64 LE at byte 5: magic 2 + version 1 + reserved 1 + flags 1)
+/// so the header and the chunk table disagree, and require BOTH paths to refuse.
+///
+/// NOTE: this one deliberately still RUNS under `--release`, unlike its siblings, because
+/// the `--numa off` arm is a real check there. But be clear about what a green release run
+/// proves: `QZ_NUMA_FORCE_WORKERS` is compiled out in release, so the `auto` arm falls back
+/// to the in-process decode and the SHARDED guard is not exercised at all — the loop tests
+/// the same path twice. Only a debug run covers the sharded path this test was written for.
+#[test]
+fn forced_shard_decode_rejects_a_header_count_the_chunk_table_disagrees_with() {
+    let temp = TempDir::new().unwrap();
+    let p = temp.path();
+    let bam = p.join("in.bam");
+    create_test_bam(&bam, 600_000);
+
+    let archive = p.join("a.bz");
+    bz().arg("compress")
+        .arg("-i").arg(&bam)
+        .arg("-o").arg(&archive)
+        .arg("-l").arg("1")
+        .arg("-w").arg(p)
+        .assert()
+        .success();
+
+    let mut bytes = std::fs::read(&archive).unwrap();
+    let n = u64::from_le_bytes(bytes[5..13].try_into().unwrap());
+    bytes[5..13].copy_from_slice(&(n + 1).to_le_bytes());
+    let tampered = p.join("tampered.bz");
+    std::fs::write(&tampered, &bytes).unwrap();
+
+    for mode in ["off", "auto"] {
+        let out = p.join(format!("out_{mode}.bam"));
+        let mut c = bz();
+        c.arg("decompress")
+            .arg("--numa").arg(mode)
+            .arg("-i").arg(&tampered)
+            .arg("-o").arg(&out)
+            .arg("-w").arg(p);
+        if mode == "auto" {
+            c.env("QZ_NUMA_FORCE_WORKERS", "2");
+        }
+        c.assert().failure();
+    }
 }

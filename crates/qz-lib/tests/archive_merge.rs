@@ -474,20 +474,39 @@ fn merge_archives_single_end_roundtrips_via_new_entry() {
 }
 
 #[test]
-fn merge_archives_rejects_reference_archive_type() {
-    // Synthesize an archive_type=2 front-header byte and confirm the dispatcher
-    // rejects it by message (no reference fixture needed — we forge the type byte).
+fn merge_archives_rejects_a_tampered_front_header() {
+    // This used to forge the archive_type byte and assert the reference-rejection
+    // message. The front header now carries a CRC32, so a flipped byte is caught as
+    // corruption BEFORE the dispatcher reads the type — which is the stronger
+    // guarantee. The dispatcher's own reference/cluster arms are covered by
+    // `merge::tests::merge_rejects_reference_archive_types` (in-crate, where a valid
+    // header can be built through `FixedHeader::write_v5`).
     let td = tempfile::TempDir::new().unwrap();
     let d = td.path();
     let a = compress_to(d, &make_fastq(8, 40), "a", 8);
-    let mut bytes = std::fs::read(&a).unwrap();
-    bytes[3] = 2; // archive_type byte (header byte 3)
-    let forged = d.join("forged_ref.qz");
-    std::fs::write(&forged, &bytes).unwrap();
-    let out = d.join("o.qz");
-    let mut w = std::io::BufWriter::new(std::fs::File::create(&out).unwrap());
-    let err = qz_lib::compression::merge_archives(&[forged], &mut w).unwrap_err().to_string();
-    assert!(err.contains("reference"), "reference merge must be rejected, got: {err}");
+    // Each flip must leave the header STRUCTURALLY valid, so the CRC is what rejects
+    // it rather than an earlier consistency check. (Flipping FLAG_CONST_LENGTHS, for
+    // instance, is caught first by the header_size-vs-flags check.)
+    for (byte, mask, what) in [
+        (3usize, 0x02u8, "archive_type"),
+        (9, 0x04, "flags/FLAG_FASTA"),
+        (8, 0x02, "encoding_type"),
+        (10, 0x01, "quality_binning_code"),
+    ] {
+        let mut bytes = std::fs::read(&a).unwrap();
+        bytes[byte] ^= mask;
+        let forged = d.join(format!("forged_{byte}.qz"));
+        std::fs::write(&forged, &bytes).unwrap();
+        let out = d.join(format!("o_{byte}.qz"));
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&out).unwrap());
+        let err = qz_lib::compression::merge_archives(&[forged], &mut w)
+            .expect_err("a tampered header must be rejected")
+            .to_string();
+        assert!(
+            err.contains("CRC32"),
+            "flipping the {what} byte must fail the header CRC, got: {err}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

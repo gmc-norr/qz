@@ -30,6 +30,7 @@ use super::decompress_impl::{
     decode_block_bounds, read_fixed_header, validate_single_end_directory,
     validate_single_end_directory_structure,
 };
+use super::ArchiveKind;
 use super::read_chunk_layout;
 
 struct Shard {
@@ -38,6 +39,121 @@ struct Shard {
     /// Validated, CRC-checked per-chunk decoded output byte lengths (from
     /// `read_chunk_layout`). Length == `dir.num_chunks`.
     decoded_sizes: Vec<u64>,
+}
+
+/// The one FASTA `(wrap_width, max_line)` pair shared by every input of a merge.
+///
+/// The merged footer holds ONE width and decode re-wraps every input at it, so two inputs
+/// with different non-zero widths cannot both come back byte-identical. Those are refused.
+///
+/// **Width 0 is not evidence of a different file.** It means "no record in this piece had
+/// two or more sequence lines" — exactly what a piece of a uniformly wrapped file looks
+/// like when every record in it happens to be short. Splitting `>a\nACG\n` +
+/// `>c\nACGT\nACGT\nA\n` at the record boundary yields widths 0 and 4 although the
+/// concatenation is uniformly wrapped at 4.
+///
+/// Such a piece may adopt the width W iff its longest line fits in W. A zero-width piece
+/// has at most one line per record, so `max_line <= W` is precisely "no record here
+/// re-wraps", which keeps both the emitted bytes and the copied `ChunkDecodedSizes`
+/// correct. Where it does not fit, the pieces really are not one uniformly wrapped file.
+///
+/// This used to refuse every `[0, W]` merge with the false diagnosis "these are not pieces
+/// of one file", because no archive stored the longest line. `fasta_max_line` does now.
+///
+/// **Undocumented-until-now precondition:** the adoption rule is sound only because a
+/// shard's `fasta_max_line` is the true longest OUTPUT line. That holds for genuine FASTA
+/// input, but NOT for a `--no-quality` / `--to-fasta` archive (FASTQ input, FASTA-shaped
+/// output): such an archive never wraps, so it records `wrap=0, max_line=0` even though
+/// its emitted sequence lines are full length, not zero-length. If such a shard could
+/// merge with a genuinely wrapped one, `0 <= W` would pass here and every one of its
+/// records would be re-wrapped on decode — a byte-identity break this function cannot see,
+/// because it only ever looks at the two stored integers, not at what produced them.
+///
+/// This is unreachable today ONLY because `merge_single_core`'s front-header
+/// byte-identity gate (see the "front headers differ" check) refuses to merge archives
+/// whose flags bytes differ, and a `--no-quality` archive sets `FLAG_HEADERS_ARE_FASTQ`
+/// while a genuine FASTA archive does not — so the two can never reach this function
+/// side by side. That gate is load-bearing for this rule's soundness, not merely an
+/// unrelated config check.
+pub(crate) fn common_fasta_layout(shards: &[(u16, u32)]) -> Result<(u16, u32)> {
+    let max_line = shards.iter().map(|&(_, m)| m).max().unwrap_or(0);
+
+    let mut width: Option<(usize, u16)> = None;
+    for (i, &(w, _)) in shards.iter().enumerate() {
+        if w == 0 {
+            continue;
+        }
+        match width {
+            None => width = Some((i, w)),
+            Some((_, known)) if known == w => {}
+            Some((j, known)) => bail!(
+                "qz merge: input {i} wraps FASTA at {w} but input {j} wraps at {known} — \
+                 one archive stores ONE wrap width, so these cannot both decode \
+                 byte-identically"
+            ),
+        }
+    }
+
+    let Some((_, w)) = width else {
+        return Ok((0, max_line));
+    };
+
+    for (i, &(shard_w, shard_max)) in shards.iter().enumerate() {
+        if shard_w != 0 {
+            // A non-zero-width shard's max_line already equals its width — enforced by
+            // `ChunkDirectory::parse` (via `read_v5_footer`) before any shard ever reaches
+            // this function. Restated here as a debug_assert so the invariant this loop
+            // relies on (skipping non-zero-width shards below is safe) is checkable
+            // locally, not three files away.
+            debug_assert_eq!(
+                shard_max,
+                u32::from(shard_w),
+                "input {i}: parse should have refused fasta_max_line {shard_max} != \
+                 fasta_wrap_width {shard_w}, but it reached merge"
+            );
+        }
+        if shard_w == 0 && shard_max > u32::from(w) {
+            bail!(
+                "qz merge: input {i} records no wrap width but holds a {shard_max}-byte \
+                 sequence line, longer than the wrap width {w} of the other inputs. \
+                 Merging would re-wrap that record, so these are not pieces of one \
+                 uniformly wrapped file. Re-compress the concatenated FASTA in one pass."
+            );
+        }
+    }
+    Ok((w, max_line))
+}
+
+/// Refuse a non-final shard whose file ends SHORT of the archive's own line ending.
+///
+/// A short final terminator also SHORTENS that chunk's `ChunkDecodedSizes` entry. Once the
+/// shard is followed by another, decode emits the FULL line ending at that former boundary
+/// while the copied size table still says short: ordinary decode gains a byte relative to
+/// concatenating the inputs, and the NUMA direct-write path fails its region check. Only
+/// the LAST shard may end short.
+///
+/// Testing `n == 0` is NOT enough, and shipped that way: on a CRLF archive a file ending in
+/// a bare `\r` stores `n == 1` — short, but not zero, so it passed the guard and produced
+/// an archive whose decoded length and size table disagreed by one byte.
+///
+/// This never fires for the intended use: NUMA byte-range compress splits ONE file at
+/// record boundaries, so only the final shard can end short.
+pub(crate) fn refuse_short_nonfinal_terminator(
+    input_index: usize,
+    final_terminator_len: [u8; 2],
+    n_mates: usize,
+    nl_len: usize,
+) -> Result<()> {
+    for (mate, &n) in final_terminator_len.iter().take(n_mates).enumerate() {
+        if usize::from(n) < nl_len {
+            bail!(
+                "qz merge: input {input_index} mate {mate} ends with {n} terminator byte(s), \
+                 short of this archive's {nl_len}-byte line ending, so it cannot be followed \
+                 by another archive. Merge it last."
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Read the `archive_type` byte (header byte 3) of every input; require they all
@@ -64,20 +180,23 @@ fn common_archive_type(inputs: &[PathBuf]) -> Result<u8> {
 }
 
 /// Merge N v5 archives of the same `archive_type` into one, streamed to `out`.
-/// Dispatches on the type: single-end (0) and paired (1) merge here; reference
-/// (2/4) is handled separately by `merge_reference_archives_to_path` (it needs the
-/// FASTA); cluster (3) cannot merge.
+/// Dispatches on the kind: single-end and paired merge here; both reference kinds
+/// are handled separately by `merge_reference_archives_to_path` (it needs the
+/// FASTA); both cluster kinds cannot merge. Matched on `ArchiveKind` with no
+/// catch-all over kinds, so a new kind is a compile error here rather than an
+/// "unknown archive_type" report about a type qz itself wrote.
 pub fn merge_archives(inputs: &[PathBuf], out: &mut dyn Write) -> Result<()> {
-    match common_archive_type(inputs)? {
-        0 => merge_single_core(inputs, out),
-        1 => merge_paired_core(inputs, out),
-        2 | 4 => bail!(
+    let ty = common_archive_type(inputs)?;
+    match ArchiveKind::from_wire(ty) {
+        Some(ArchiveKind::SingleEnd) => merge_single_core(inputs, out),
+        Some(ArchiveKind::Paired) => merge_paired_core(inputs, out),
+        Some(ArchiveKind::PairedRef | ArchiveKind::SingleRef) => bail!(
             "qz merge: reference archives need `qz merge --reference <fasta>` (the per-shard coverage globals are re-derived from the reference, not concatenated)"
         ),
-        3 => bail!(
+        Some(ArchiveKind::ClusterSingle | ArchiveKind::ClusterPaired) => bail!(
             "qz merge: cluster archives cannot be merged (order is dropped per-archive; a merged set would not be reconstructible)"
         ),
-        other => bail!("qz merge: unknown archive_type {other}"),
+        None => bail!("qz merge: unknown archive_type {ty}"),
     }
 }
 
@@ -139,9 +258,12 @@ fn merge_paired_core(inputs: &[PathBuf], out: &mut dyn Write) -> Result<()> {
         per_mate: Vec<Vec<u64>>,
     }
     let mut shards: Vec<PShard> = Vec::with_capacity(inputs.len());
+    // Front headers are gated byte-identical below, so any shard gives the same layout.
+    let mut nl_len: usize = 1;
 
     for path in inputs {
         let (hdr, header_end) = read_fixed_header(path)?;
+        nl_len = hdr.text_layout().line_ending.bytes().len();
         if hdr.archive_type != 1 {
             bail!(
                 "qz merge: {} is not a paired archive (archive_type {})",
@@ -197,6 +319,24 @@ fn merge_paired_core(inputs: &[PathBuf], out: &mut dyn Write) -> Result<()> {
     let mut num_reads: u64 = 0;
     let overflow = || anyhow::anyhow!("qz merge: archive metadata overflow (forged input?)");
 
+    // Only the LAST input's final-terminator value survives into the merged footer, so a
+    // NON-final input that ends unterminated cannot be merged: its last chunk's entry in
+    // the decoded-size table was shortened at encode, but in the merged archive that
+    // chunk is no longer last, so decode emits the full line ending for it and overruns
+    // its region on the NUMA direct-write path. Refuse rather than emit an archive that
+    // fails only later, on one decode path.
+    //
+    // This never fires for the intended use: NUMA byte-range compress splits ONE file at
+    // record boundaries, so only the final shard can end unterminated.
+    for (i, shard) in shards.iter().enumerate().take(shards.len().saturating_sub(1)) {
+        refuse_short_nonfinal_terminator(i, shard.dir.final_terminator_len, 2, nl_len)?;
+    }
+    let final_terminator_len = shards
+        .last()
+        .map(|s| s.dir.final_terminator_len)
+        .unwrap_or([1, 1]);
+
+
     for shard in &shards {
         let mut f = std::fs::File::open(&shard.path)?;
         for e in shard.dir.entries.iter().filter(|e| e.chunk_index != GLOBAL_SENTINEL) {
@@ -238,7 +378,22 @@ fn merge_paired_core(inputs: &[PathBuf], out: &mut dyn Write) -> Result<()> {
     )?;
 
     // Self-check the rebuilt directory with decode's own validators, then write tail.
-    let dir = ChunkDirectory { num_reads, num_chunks: chunk_base, entries: merged };
+    let (fasta_wrap_width, fasta_max_line) = common_fasta_layout(
+        &shards
+            .iter()
+            .map(|s| (s.dir.fasta_wrap_width, s.dir.fasta_max_line))
+            .collect::<Vec<_>>(),
+    )?;
+    let dir = ChunkDirectory {
+        final_terminator_len,
+        fasta_wrap_width,
+        // Always 0 here — paired input is never FASTA — but computed rather than
+        // assumed, for the same reason the width above is.
+        fasta_max_line,
+        num_reads,
+        num_chunks: chunk_base,
+        entries: merged,
+    };
     validate_directory_spans(&dir.entries, header_end0, pos)?;
     super::paired::format::validate_paired_directory(&dir)?;
     write_footer_and_locator(out, &dir)?;
@@ -264,9 +419,12 @@ fn merge_single_core(inputs: &[PathBuf], out: &mut dyn Write) -> Result<()> {
     let mut header_end0: u64 = 0;
     let mut has_rc_canon0 = false;
     let mut shards: Vec<Shard> = Vec::with_capacity(inputs.len());
+    // Front headers are gated byte-identical below, so any shard gives the same layout.
+    let mut nl_len: usize = 1;
 
     for path in inputs {
         let (hdr, header_end) = read_fixed_header(path)?;
+        nl_len = hdr.text_layout().line_ending.bytes().len();
         if hdr.archive_type != 0 {
             bail!(
                 "qz merge: {} is not a single-end archive (archive_type {})",
@@ -330,6 +488,24 @@ fn merge_single_core(inputs: &[PathBuf], out: &mut dyn Write) -> Result<()> {
 
     let overflow = || anyhow::anyhow!("qz merge: archive metadata overflow (forged input?)");
 
+    // Only the LAST input's final-terminator value survives into the merged footer, so a
+    // NON-final input that ends unterminated cannot be merged: its last chunk's entry in
+    // the decoded-size table was shortened at encode, but in the merged archive that
+    // chunk is no longer last, so decode emits the full line ending for it and overruns
+    // its region on the NUMA direct-write path. Refuse rather than emit an archive that
+    // fails only later, on one decode path.
+    //
+    // This never fires for the intended use: NUMA byte-range compress splits ONE file at
+    // record boundaries, so only the final shard can end unterminated.
+    for (i, shard) in shards.iter().enumerate().take(shards.len().saturating_sub(1)) {
+        refuse_short_nonfinal_terminator(i, shard.dir.final_terminator_len, 2, nl_len)?;
+    }
+    let final_terminator_len = shards
+        .last()
+        .map(|s| s.dir.final_terminator_len)
+        .unwrap_or([1, 1]);
+
+
     for shard in &shards {
         let mut f = std::fs::File::open(&shard.path)?;
         merged_sizes.extend_from_slice(&shard.decoded_sizes);
@@ -378,7 +554,24 @@ fn merge_single_core(inputs: &[PathBuf], out: &mut dyn Write) -> Result<()> {
     // Self-check the rebuilt directory with decode's own validators, then write tail.
     // The file-based inline-frame half is intentionally NOT re-run: merged frames are
     // verbatim copies of inputs already validated in pass 1, and `out` may be stdout.
+    let (fasta_wrap_width, fasta_max_line) = common_fasta_layout(
+        &shards
+            .iter()
+            .map(|s| (s.dir.fasta_wrap_width, s.dir.fasta_max_line))
+            .collect::<Vec<_>>(),
+    )?;
     let dir = ChunkDirectory {
+        final_terminator_len,
+        fasta_wrap_width,
+        // The longest line the inputs saw. FASTA is single-end only, so this is the ONE
+        // merge path where it can be non-zero. `common_fasta_layout` may now let a
+        // zero-width shard ADOPT the others' width when its own line fits under it — see
+        // `ChunkDirectory::fasta_max_line`'s field doc (chunk_directory.rs) for why
+        // hardcoding this to 0 previously made `merge` write an archive its OWN `parse`
+        // refuses ("fasta_max_line 0 contradicts wrap width 4"), and
+        // `merging_two_equally_wrapped_fasta_shards_produces_a_decodable_archive`
+        // (integration_test.rs) for the regression this guards against.
+        fasta_max_line,
         num_reads,
         num_chunks: chunk_base,
         entries: merged,
@@ -417,20 +610,14 @@ fn merge_to_path_with(
         name.push(super::atomic_tmp_suffix());
         output.with_file_name(name)
     };
-    struct TmpCleanup(PathBuf);
-    impl Drop for TmpCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
     let file = super::create_new_for_write(&tmp)
         .map_err(|e| anyhow::anyhow!("Failed to create temp output {}: {}", tmp.display(), e))?;
-    let guard = TmpCleanup(tmp.clone());
+    let guard = super::TmpCleanup::new(tmp.clone());
     let mut out = BufWriter::new(file);
     f(inputs, &mut out)?;
     out.flush()?;
     drop(out);
-    std::mem::forget(guard); // success: keep the renamed output
+    guard.disarm(); // success: keep the renamed output
     if let Err(e) = std::fs::rename(&tmp, output) {
         let _ = std::fs::remove_file(&tmp);
         bail!("Failed to rename temp file to {}: {}", output.display(), e);
@@ -481,10 +668,206 @@ fn read_frame(f: &mut std::fs::File, offset: u64, length: u64) -> Result<Vec<u8>
 
 #[cfg(test)]
 mod tests {
+
+    use super::common_fasta_layout;
+
+    /// Agreement always merges, including all-zero.
+    #[test]
+    fn merge_accepts_one_agreed_fasta_layout() {
+        assert_eq!(common_fasta_layout(&[]).unwrap(), (0, 0));
+        assert_eq!(common_fasta_layout(&[(0, 3), (0, 9)]).unwrap(), (0, 9));
+        assert_eq!(common_fasta_layout(&[(60, 60), (60, 60)]).unwrap(), (60, 60));
+    }
+
+    /// Two genuinely different widths cannot both decode byte-identically.
+    #[test]
+    fn merge_refuses_two_different_nonzero_widths() {
+        let err = common_fasta_layout(&[(60, 60), (70, 70)]).unwrap_err().to_string();
+        assert!(err.contains("wraps at 60") && err.contains("wraps FASTA at 70"), "got: {err}");
+    }
+
+    /// A zero-width piece whose longest line FITS the other's width is a piece of the same
+    /// uniformly wrapped file: adopting W leaves every one of its records on one line, so
+    /// the merge is lossless. This is the case that used to be refused outright.
+    #[test]
+    fn merge_adopts_the_width_when_a_zero_width_piece_fits() {
+        assert_eq!(common_fasta_layout(&[(0, 3), (4, 4)]).unwrap(), (4, 4));
+        assert_eq!(common_fasta_layout(&[(4, 4), (0, 3)]).unwrap(), (4, 4));
+        // Exactly equal fits: a 4-byte line under width 4 stays on one line.
+        assert_eq!(common_fasta_layout(&[(0, 4), (4, 4)]).unwrap(), (4, 4));
+    }
+
+    /// A zero-width piece with a line LONGER than the other's width is not a piece of the
+    /// same file: adopting W would re-wrap that record and change the bytes.
+    #[test]
+    fn merge_refuses_a_zero_width_piece_whose_line_exceeds_the_width() {
+        let err = common_fasta_layout(&[(0, 9), (4, 4)]).unwrap_err().to_string();
+        assert!(
+            err.contains("9-byte") && err.contains("wrap width 4"),
+            "the error must name the offending line and the width, got: {err}"
+        );
+        assert!(
+            !err.contains("not pieces of one file"),
+            "that claim was the old false diagnosis, got: {err}"
+        );
+        // Pin the boundary one byte over: the sibling "adopts" test covers max == W and
+        // the case above is far over (9 vs 4), leaving `> W` vs `> W + 1` itself untested.
+        // A permissive off-by-one at the fit check would keep every other test green.
+        assert!(
+            common_fasta_layout(&[(0, 5), (4, 4)]).is_err(),
+            "a 5-byte line must be refused against wrap width 4 (boundary is W+1)"
+        );
+    }
+
+    /// `merge_archives` must reject reference archives by archive_type.
+    ///
+    /// Lives here rather than in `tests/archive_merge.rs` because the front header is
+    /// now CRC32-protected: flipping the type byte in a finished archive is caught as
+    /// corruption before the dispatcher ever sees it. Building the header through
+    /// `FixedHeader::write_v5` stamps a valid CRC, so this exercises the dispatcher
+    /// arm the integration test used to reach by forging.
+    #[test]
+    fn merge_rejects_reference_archive_types() {
+        for archive_type in [2u8, 4] {
+            let td = tempfile::TempDir::new().unwrap();
+            let path = td.path().join("ref.qz");
+            let hdr = crate::compression::FixedHeader {
+                encoding_type: 0,
+                flags: 0,
+                archive_type,
+                quality_binning_code: 0,
+                quality_compressor_code: 3,
+                sequence_compressor_code: 1,
+                header_compressor_code: 1,
+                const_seq_len: 0,
+                const_qual_len: 0,
+            };
+            let mut bytes = Vec::new();
+            hdr.write_v5(&mut bytes).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+
+            let mut out = Vec::new();
+            let err = merge_archives(&[path], &mut out)
+                .expect_err("reference archives must not merge")
+                .to_string();
+            assert!(
+                err.contains("reference"),
+                "archive_type {archive_type} must be rejected as a reference archive, got: {err}"
+            );
+        }
+    }
+
+    /// Cluster archives are likewise rejected by type.
+    #[test]
+    fn merge_rejects_cluster_archive_type() {
+        let td = tempfile::TempDir::new().unwrap();
+        let path = td.path().join("cluster.qz");
+        let hdr = crate::compression::FixedHeader {
+            encoding_type: 11,
+            flags: 0,
+            archive_type: 3,
+            quality_binning_code: 0,
+            quality_compressor_code: 3,
+            sequence_compressor_code: 1,
+            header_compressor_code: 1,
+            const_seq_len: 0,
+            const_qual_len: 0,
+        };
+        let mut bytes = Vec::new();
+        hdr.write_v5(&mut bytes).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut out = Vec::new();
+        let err = merge_archives(&[path], &mut out).unwrap_err().to_string();
+        assert!(err.contains("cluster"), "expected a cluster rejection, got: {err}");
+    }
+
+    /// Review finding (Important 1): paired cluster archives declare `archive_type =
+    /// 5` (Task 1, `feat(cluster)!: paired cluster gets archive_type = 5`), and the
+    /// dispatch arm above must accept BOTH 3 and 5. Before that fix, a type-5 archive
+    /// fell through to the `other` arm and told the user their archive's type was
+    /// unrecognised — for a type `qz` itself just wrote — instead of the correct
+    /// cluster-cannot-be-merged refusal. Mirrors `merge_rejects_cluster_archive_type`
+    /// above (hand-built header; `write_v5` stamps a valid CRC so this reaches the
+    /// dispatcher arm rather than being rejected earlier as corrupt).
+    #[test]
+    fn merge_rejects_paired_cluster_archive_type() {
+        let td = tempfile::TempDir::new().unwrap();
+        let path = td.path().join("paired_cluster.qz");
+        let hdr = crate::compression::FixedHeader {
+            encoding_type: 11,
+            flags: 0,
+            archive_type: 5,
+            quality_binning_code: 0,
+            quality_compressor_code: 3,
+            sequence_compressor_code: 1,
+            header_compressor_code: 1,
+            const_seq_len: 0,
+            const_qual_len: 0,
+        };
+        let mut bytes = Vec::new();
+        hdr.write_v5(&mut bytes).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut out = Vec::new();
+        let err = merge_archives(&[path], &mut out).unwrap_err().to_string();
+        assert!(
+            err.contains("cluster"),
+            "expected the cluster-cannot-be-merged rejection, not an unknown-type error, got: {err}"
+        );
+        assert!(
+            !err.contains("unknown archive_type"),
+            "type 5 must reach the cluster arm, not fall through to `other`, got: {err}"
+        );
+    }
     use super::*;
     use crate::cli::{AdvancedOptions, CompressConfig};
     use crate::compression::chunk_directory::{GLOBAL_SENTINEL, StreamRole, read_v5_footer};
     use crate::compression::decompress_impl::read_fixed_header;
+
+    /// Review 2026-09-05, finding 1. The guard tested `n == 0`, so a CRLF file ending in a
+    /// bare `\r` — n == 1, short but not zero — passed it. That shard's last chunk had a
+    /// SHORTENED decoded-size entry, and once another archive follows it decode emits the
+    /// full `\r\n` there while the copied size table still says short: ordinary decode
+    /// gains a byte, and NUMA direct-write fails its region check.
+    ///
+    /// The control matters as much as the refusal — refusing everything would also pass a
+    /// test that only asserted `is_err()`.
+    #[test]
+    fn merge_refuses_a_non_final_shard_short_of_the_line_ending() {
+        let td = tempfile::TempDir::new().unwrap();
+        let d = td.path();
+        let full: &[u8] = b"@r0\r\nACGT\r\n+\r\nIIII\r\n@r1\r\nTGCA\r\n+\r\nJJJJ\r\n";
+
+        let build = |name: &str, bytes: &[u8]| -> std::path::PathBuf {
+            let input = d.join(format!("{name}.fastq"));
+            std::fs::write(&input, bytes).unwrap();
+            let arc = d.join(format!("{name}.qz"));
+            crate::compression::compress(&CompressConfig {
+                input: vec![input],
+                output: arc.clone(),
+                working_dir: d.to_path_buf(),
+                threads: 1,
+                force: true,
+                advanced: AdvancedOptions { chunk_records: 2, ..AdvancedOptions::default() },
+                ..CompressConfig::default()
+            })
+            .unwrap();
+            arc
+        };
+
+        let tail = build("tail", full);
+        // 2 = fully terminated (must merge), 1 = bare `\r`, 0 = nothing.
+        for keep in [2usize, 1, 0] {
+            let head = build(&format!("head{keep}"), &full[..full.len() - (2 - keep)]);
+            let merged = d.join(format!("m{keep}.qz"));
+            let result = merge_archives_to_path(&[head, tail.clone()], &merged, true);
+            if keep == 2 {
+                result.expect("a fully terminated non-final shard must still merge");
+            } else {
+                let err = result.expect_err("short non-final terminator must be refused").to_string();
+                assert!(err.contains("terminator byte"), "wrong refusal for keep={keep}: {err}");
+            }
+        }
+    }
 
     /// A CRC-corrupt source ChunkDecodedSizes table must be rejected by the merge
     /// (via read_chunk_layout's frame-CRC check), never laundered into the output.

@@ -777,7 +777,7 @@ mod tests {
         // N−M = 5−4 = 1 per mate, so each (chunk,mate) carries a FallbackPool.
         entries.push(ude_chunk_fallback(0, 1, 1));
         entries.push(ude_chunk_fallback(0, 2, 1));
-        ChunkDirectory {
+        ChunkDirectory { fasta_wrap_width: 0, fasta_max_line: 0, final_terminator_len: [1, 1],
             num_reads: 5,
             num_chunks: 1,
             entries,
@@ -794,7 +794,7 @@ mod tests {
         let mut entries = ude_globals();
         entries.extend(ude_chunk_entries(0, 1, 100));
         entries.push(ude_chunk_fallback(0, 1, 1));
-        ChunkDirectory {
+        ChunkDirectory { fasta_wrap_width: 0, fasta_max_line: 0, final_terminator_len: [1, 1],
             num_reads: 5,
             num_chunks: 1,
             entries,
@@ -1012,7 +1012,7 @@ mod tests {
         entries.extend(ude_chunk_entries(0, 2, 300));
         entries.push(ude_chunk_fallback(0, 1, 0)); // present but empty (N==M)
         entries.push(ude_chunk_fallback(0, 2, 1)); // mate 2 F_group = 5−4 = 1
-        let dir = ChunkDirectory {
+        let dir = ChunkDirectory { fasta_wrap_width: 0, fasta_max_line: 0, final_terminator_len: [1, 1],
             num_reads: 5,
             num_chunks: 1,
             entries,
@@ -1096,7 +1096,7 @@ mod tests {
         entries.extend(ude_chunk_entries(0, 2, 300));
         entries.extend(ude_chunk_entries(1, 1, 500));
         entries.extend(ude_chunk_entries(1, 2, 700));
-        let dir = ChunkDirectory {
+        let dir = ChunkDirectory { fasta_wrap_width: 0, fasta_max_line: 0, final_terminator_len: [1, 1],
             num_reads: 10,
             num_chunks: 1, // understates the 2 chunks present → 40 entries over the 28 cap
             entries,

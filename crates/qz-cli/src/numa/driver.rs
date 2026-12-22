@@ -5,6 +5,7 @@ use crate::numa::runtime::{self, ShardGuard};
 use crate::numa::{topology, NumaMode};
 use anyhow::Result;
 use qz_lib::cli::DecompressConfig;
+use qz_lib::compression::{ArchiveKind, OutputContract};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -67,13 +68,14 @@ pub fn decompress_with_numa(mode: NumaMode, config: &DecompressConfig) -> Result
         },
     };
 
-    // Cluster archives (archive_type 3) are not chunk-range shardable; decode them
-    // in-process for EVERY mode, including Fixed. Unlike the mixed-codec legacy paired
-    // non-shardable case (a degenerate edge that errors under Fixed via the gate),
-    // `--cluster` is a first-class user mode, so an explicit `--numa N` on a cluster
-    // archive must decode correctly rather than fail. Emit a one-line note under Fixed
-    // so a user who asked for sharding knows why it did not apply.
-    if layout.archive_type == 3 {
+    // Cluster archives (either kind) are not chunk-range shardable; decode them
+    // in-process for EVERY mode, including Fixed. Unlike the
+    // mixed-codec legacy paired non-shardable case (a degenerate edge that errors
+    // under Fixed via the gate), `--cluster` is a first-class user mode, so an
+    // explicit `--numa N` on a cluster archive must decode correctly rather than
+    // fail. Emit a one-line note under Fixed so a user who asked for sharding knows
+    // why it did not apply.
+    if ArchiveKind::from_wire(layout.archive_type).is_some_and(ArchiveKind::is_cluster) {
         if matches!(mode, NumaMode::Fixed(_)) {
             eprintln!(
                 "note: cluster (--cluster) archives are not NUMA-shardable; decoding in-process"
@@ -198,6 +200,45 @@ fn worker_command(
     cmd
 }
 
+/// The single `-o` value a sharded decode writes to, rejecting the wrong count.
+///
+/// Every non-cluster mode takes exactly ONE `-o`: single-end (0) and single-end
+/// reference (4) write it verbatim; paired (1) and reference (2) use it as a PREFIX
+/// (`_R1.fastq` / `_R2.fastq`). `qz_lib::compression::decompress` enforces this, but
+/// the sharded path never reached that check — it took `config.output[0]` and silently
+/// dropped the rest, exiting 0. A pipeline doing `qz decompress -o R1.fq -o R2.fq &&
+/// aligner R1.fq R2.fq` therefore saw success, found no `R1.fq`/`R2.fq` (or a STALE
+/// pair from an earlier run), and aligned the wrong data.
+///
+/// This RETURNS the path rather than only validating it, so neither sharded entry
+/// point can obtain its output name without passing the check.
+fn sharded_output_prefix(
+    archive_type: u8,
+    config: &DecompressConfig,
+) -> Result<&std::path::PathBuf> {
+    // The same rule, and the same per-kind wording, as the in-process check in
+    // `compression::decompress_with_kind`: cluster never reaches the sharded path,
+    // so only `Single` and `Prefix` kinds are possible here.
+    if config.output.len() != 1 {
+        match ArchiveKind::from_wire(archive_type).map(ArchiveKind::output_contract) {
+            Some(OutputContract::Single) => anyhow::bail!(
+                "this archive decompresses to a single -o argument; got {} -o values",
+                config.output.len()
+            ),
+            Some(OutputContract::Prefix) => anyhow::bail!(
+                "this archive takes a single -o argument as the output PREFIX \
+                 (\u{2192} <prefix>_R1.fastq / <prefix>_R2.fastq); got {} -o values",
+                config.output.len()
+            ),
+            Some(OutputContract::TwoExact) | None => {}
+        }
+    }
+    config
+        .output
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("decompress requires an -o output path"))
+}
+
 fn run_sharded(
     ranges: &[WorkerRange],
     config: &DecompressConfig,
@@ -206,7 +247,7 @@ fn run_sharded(
 ) -> Result<()> {
     let exe = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("cannot locate self for re-exec: {e}"))?;
-    let final_out = &config.output[0];
+    let final_out = sharded_output_prefix(archive_type, config)?;
     // Single-output modes: single-end default (0) AND single-end reference (4) each
     // write ONE bare output[0] file. Paired (1) and (two-output) reference (2) write
     // two suffixed files.
@@ -311,7 +352,7 @@ fn run_sharded_direct(
     exe: &std::path::Path,
 ) -> Result<()> {
     use crate::numa::assemble::with_suffix;
-    let final_out = &config.output[0];
+    let final_out = sharded_output_prefix(archive_type, config)?;
 
     // Mode-sensitive bail mirroring decompress_with_numa's: auto → correct in-process
     // decode (ignores the table), fixed → hard error.

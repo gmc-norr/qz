@@ -18,6 +18,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::Write;
 
+use crate::bounded_read;
 use crate::compression::bsc;
 
 /// Header format detected from parsing
@@ -531,7 +532,12 @@ fn decompress_sra(data: &[u8], num_reads: usize, wide: bool) -> Result<Vec<Strin
     let name_prefix = read_string(data, &mut pos)?;
     let pair_suffix = read_string(data, &mut pos)?;
     let combos = read_combo_dict(data, &mut pos)?;
-    let stored_n = read_u32(data, &mut pos)? as usize;
+    // Plain reader, not the capped one: the `ensure!` below is an EQUALITY against
+    // `num_reads`, which is strictly stronger than any magnitude cap. Adding a cap
+    // here would be dead weight; replacing the equality with one would be a
+    // weakening (a stored_n *below* num_reads must be rejected too).
+    let stored_n =
+        bounded_read::read_u32_le(data, &mut pos, "header_col SRA header count")? as usize;
     anyhow::ensure!(
         stored_n == num_reads,
         "SRA header count mismatch: stored {stored_n}, expected {num_reads}"
@@ -545,10 +551,20 @@ fn decompress_sra(data: &[u8], num_reads: usize, wide: bool) -> Result<Vec<Strin
     let s_xs = read_compressed_slice(data, &mut pos)?;
     let s_ys = read_compressed_slice(data, &mut pos)?;
 
-    let col_blobs: [&[u8]; 6] = [s_rn, s_ci, s_ln, s_ti, s_xs, s_ys];
+    // Every SRA column is fixed-width per record (u32 read number, u8 combo index
+    // and lane, u16/u32 spatial), so each decode is capped at its exact size.
+    let sw = spatial_width(wide);
+    let col_blobs: [(&[u8], usize); 6] = [
+        (s_rn, fixed_column_cap(num_reads, 4)),
+        (s_ci, fixed_column_cap(num_reads, 1)),
+        (s_ln, fixed_column_cap(num_reads, 1)),
+        (s_ti, fixed_column_cap(num_reads, sw)),
+        (s_xs, fixed_column_cap(num_reads, sw)),
+        (s_ys, fixed_column_cap(num_reads, sw)),
+    ];
     let col_results: Vec<Result<Vec<u8>>> = col_blobs
         .into_par_iter()
-        .map(bsc::decompress_parallel)
+        .map(|(blob, cap)| bsc::decompress_parallel_max(blob, cap))
         .collect();
     let mut col_iter = col_results.into_iter();
     let d_rn = col_iter.next().unwrap()?;
@@ -601,6 +617,15 @@ fn reconstruct_sra_headers(
         }
     };
 
+    // Bound the untrusted record count by the per-record combo-index stream (one
+    // byte per read) before the parallel collect pre-allocates `num_reads` outputs,
+    // so a crafted header block can't drive a huge speculative allocation. A valid
+    // archive satisfies equality (one combo index per read).
+    anyhow::ensure!(
+        num_reads <= d_ci.len(),
+        "SRA headers: num_reads {num_reads} exceeds combo-index stream length {} (corrupt archive)",
+        d_ci.len()
+    );
     (0..num_reads)
         .into_par_iter()
         .map(|i| {
@@ -643,7 +668,12 @@ fn decompress_sra_into_varint(data: &[u8], num_reads: usize, wide: bool) -> Resu
     let name_prefix = read_string(data, &mut pos)?;
     let pair_suffix = read_string(data, &mut pos)?;
     let combos = read_combo_dict(data, &mut pos)?;
-    let stored_n = read_u32(data, &mut pos)? as usize;
+    // Plain reader, not the capped one: the `ensure!` below is an EQUALITY against
+    // `num_reads`, which is strictly stronger than any magnitude cap. Adding a cap
+    // here would be dead weight; replacing the equality with one would be a
+    // weakening (a stored_n *below* num_reads must be rejected too).
+    let stored_n =
+        bounded_read::read_u32_le(data, &mut pos, "header_col SRA header count")? as usize;
     anyhow::ensure!(
         stored_n == num_reads,
         "SRA header count mismatch: stored {stored_n}, expected {num_reads}"
@@ -656,10 +686,20 @@ fn decompress_sra_into_varint(data: &[u8], num_reads: usize, wide: bool) -> Resu
     let s_xs = read_compressed_slice(data, &mut pos)?;
     let s_ys = read_compressed_slice(data, &mut pos)?;
 
-    let col_blobs: [&[u8]; 6] = [s_rn, s_ci, s_ln, s_ti, s_xs, s_ys];
+    // Every SRA column is fixed-width per record (u32 read number, u8 combo index
+    // and lane, u16/u32 spatial), so each decode is capped at its exact size.
+    let sw = spatial_width(wide);
+    let col_blobs: [(&[u8], usize); 6] = [
+        (s_rn, fixed_column_cap(num_reads, 4)),
+        (s_ci, fixed_column_cap(num_reads, 1)),
+        (s_ln, fixed_column_cap(num_reads, 1)),
+        (s_ti, fixed_column_cap(num_reads, sw)),
+        (s_xs, fixed_column_cap(num_reads, sw)),
+        (s_ys, fixed_column_cap(num_reads, sw)),
+    ];
     let col_results: Vec<Result<Vec<u8>>> = col_blobs
         .into_par_iter()
-        .map(bsc::decompress_parallel)
+        .map(|(blob, cap)| bsc::decompress_parallel_max(blob, cap))
         .collect();
     let mut col_iter = col_results.into_iter();
     let d_rn = col_iter.next().unwrap()?;
@@ -1049,29 +1089,34 @@ fn decompress_casava(data: &[u8], num_reads: usize, wide: bool) -> Result<Vec<St
     let has_umi = data[pos] == 0x01;
     pos += 1;
 
-    let stored_n = read_u32(data, &mut pos)? as usize;
+    // Plain reader: see the note in `decompress_sra` — the equality below is
+    // stronger than a cap.
+    let stored_n =
+        bounded_read::read_u32_le(data, &mut pos, "header_col Casava header count")? as usize;
     anyhow::ensure!(
         stored_n == num_reads,
         "Casava header count mismatch: stored {stored_n}, expected {num_reads}"
     );
 
     // Decompress 5 spatial columns
-    let d_ci = read_and_decompress(data, &mut pos)?;
-    let d_ln = read_and_decompress(data, &mut pos)?;
-    let d_ti = read_and_decompress(data, &mut pos)?;
-    let d_xs = read_and_decompress(data, &mut pos)?;
-    let d_ys = read_and_decompress(data, &mut pos)?;
+    // Fixed-width per record: u8 combo index and lane, u16/u32 spatial.
+    let sw = spatial_width(wide);
+    let d_ci = read_and_decompress(data, &mut pos, fixed_column_cap(num_reads, 1))?;
+    let d_ln = read_and_decompress(data, &mut pos, fixed_column_cap(num_reads, 1))?;
+    let d_ti = read_and_decompress(data, &mut pos, fixed_column_cap(num_reads, sw))?;
+    let d_xs = read_and_decompress(data, &mut pos, fixed_column_cap(num_reads, sw))?;
+    let d_ys = read_and_decompress(data, &mut pos, fixed_column_cap(num_reads, sw))?;
 
     // Comment column
     let comment_data = if common_comment.is_none() {
-        Some(read_and_decompress(data, &mut pos)?)
+        Some(read_and_decompress(data, &mut pos, variable_column_cap(num_reads))?)
     } else {
         None
     };
 
     // UMI column
     let umi_data = if has_umi {
-        Some(read_and_decompress(data, &mut pos)?)
+        Some(read_and_decompress(data, &mut pos, variable_column_cap(num_reads))?)
     } else {
         None
     };
@@ -1113,6 +1158,17 @@ fn reconstruct_casava_headers(
     wide: bool,
     num_reads: usize,
 ) -> Result<Vec<String>> {
+    // Bound the untrusted record count by the per-record combo-index stream (one
+    // byte per read) BEFORE any `num_reads`-sized allocation below — the comment and
+    // UMI offset pre-scans each `Vec::with_capacity(num_reads)`, so the bound must
+    // precede them (not just the final parallel collect). A valid archive has one
+    // combo index per read (equality); a crafted huge count is rejected cleanly here
+    // instead of aborting the process at an alloc site.
+    anyhow::ensure!(
+        num_reads <= d_ci.len(),
+        "Casava headers: num_reads {num_reads} exceeds combo-index stream length {} (corrupt archive)",
+        d_ci.len()
+    );
     // Pre-scan variable-length comment offsets (sequential, needed before parallel phase)
     let comment_offsets: Option<Vec<(usize, usize)>> = if let Some(cd) = comment_data {
         let mut offsets = Vec::with_capacity(num_reads);
@@ -1224,26 +1280,41 @@ fn decompress_casava_into_varint(data: &[u8], num_reads: usize, wide: bool) -> R
     let has_umi = data[pos] == 0x01;
     pos += 1;
 
-    let stored_n = read_u32(data, &mut pos)? as usize;
+    // Plain reader: see the note in `decompress_sra` — the equality below is
+    // stronger than a cap.
+    let stored_n =
+        bounded_read::read_u32_le(data, &mut pos, "header_col Casava header count")? as usize;
     anyhow::ensure!(
         stored_n == num_reads,
         "Casava header count mismatch: stored {stored_n}, expected {num_reads}"
     );
 
-    let d_ci = read_and_decompress(data, &mut pos)?;
-    let d_ln = read_and_decompress(data, &mut pos)?;
-    let d_ti = read_and_decompress(data, &mut pos)?;
-    let d_xs = read_and_decompress(data, &mut pos)?;
-    let d_ys = read_and_decompress(data, &mut pos)?;
+    // Fixed-width per record: u8 combo index and lane, u16/u32 spatial.
+    let sw = spatial_width(wide);
+    let d_ci = read_and_decompress(data, &mut pos, fixed_column_cap(num_reads, 1))?;
+    let d_ln = read_and_decompress(data, &mut pos, fixed_column_cap(num_reads, 1))?;
+    let d_ti = read_and_decompress(data, &mut pos, fixed_column_cap(num_reads, sw))?;
+    let d_xs = read_and_decompress(data, &mut pos, fixed_column_cap(num_reads, sw))?;
+    let d_ys = read_and_decompress(data, &mut pos, fixed_column_cap(num_reads, sw))?;
+
+    // Bound the untrusted record count (one combo index per read) before the
+    // comment/UMI pre-scans below each `Vec::with_capacity(num_reads)` — a crafted
+    // huge count would otherwise abort the process at those alloc sites. This is the
+    // primary streaming decode path (decompress_impl bounded-header producer).
+    anyhow::ensure!(
+        num_reads <= d_ci.len(),
+        "Casava headers: num_reads {num_reads} exceeds combo-index stream length {} (corrupt archive)",
+        d_ci.len()
+    );
 
     let comment_data = if common_comment.is_none() {
-        Some(read_and_decompress(data, &mut pos)?)
+        Some(read_and_decompress(data, &mut pos, variable_column_cap(num_reads))?)
     } else {
         None
     };
 
     let umi_data = if has_umi {
-        Some(read_and_decompress(data, &mut pos)?)
+        Some(read_and_decompress(data, &mut pos, variable_column_cap(num_reads))?)
     } else {
         None
     };
@@ -1467,29 +1538,55 @@ fn write_blob(out: &mut Vec<u8>, blob: &[u8]) {
     out.extend_from_slice(blob);
 }
 
-fn read_and_decompress(data: &[u8], pos: &mut usize) -> Result<Vec<u8>> {
+/// Exact decoded size of a FIXED-WIDTH header column: the reconstructors read
+/// `num_reads` fields of `width` bytes, so a column that expands past this is
+/// malformed by construction.
+///
+/// These columns previously decoded through `bsc::decompress_parallel`, which is
+/// `decompress_parallel_max(usize::MAX)` — unbounded. Only the raw fallback was
+/// capped, so a crafted structured blob could stack 64 MiB BSC blocks (their count
+/// bounded only by `payload / 12`) and force a multi-gigabyte allocation from a
+/// tiny archive. `.max(1)` keeps a zero-read column from producing a zero cap that
+/// would reject the legitimate empty blob.
+fn fixed_column_cap(num_reads: usize, width: usize) -> usize {
+    num_reads.saturating_mul(width).max(1)
+}
+
+/// Cap for a VARIABLE-length header column (per-record comment / UMI strings).
+/// No fixed width applies, so fall back to the per-record encode cap — the same
+/// bound the raw fallback uses.
+fn variable_column_cap(num_reads: usize) -> usize {
+    super::codecs::stream_decode_cap(num_reads)
+}
+
+/// Width in bytes of one spatial field (tile / x / y) for a column version.
+fn spatial_width(wide: bool) -> usize {
+    if wide { 4 } else { 2 }
+}
+
+fn read_and_decompress(data: &[u8], pos: &mut usize, cap: usize) -> Result<Vec<u8>> {
     let compressed = read_compressed_slice(data, pos)?;
-    bsc::decompress_parallel(compressed)
+    bsc::decompress_parallel_max(compressed, cap)
 }
 
 /// Read a length-prefixed BSC blob and return a slice without decompressing.
 fn read_compressed_slice<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
-    let len = read_u32(data, pos)? as usize;
-    if *pos + len > data.len() {
-        anyhow::bail!("header_col: truncated compressed block at offset {}", *pos);
-    }
-    let slice = &data[*pos..*pos + len];
-    *pos += len;
+    // A blob can only address the bytes that follow its own length prefix, so that
+    // remainder IS the plausible bound. Passing it to the reader is exactly the
+    // `*pos + len > data.len()` check this function used to run on the next line —
+    // with the difference that the length can no longer be read without it.
+    let max_len = data
+        .len()
+        .saturating_sub(*pos)
+        .saturating_sub(std::mem::size_of::<u32>());
+    let len =
+        bounded_read::read_u32_le_capped(data, pos, "header_col compressed block length", max_len)?;
+    // `len <= max_len` is precisely `*pos + len <= data.len()`, so neither the
+    // addition nor the slice can go out of range.
+    let end = *pos + len;
+    let slice = &data[*pos..end];
+    *pos = end;
     Ok(slice)
-}
-
-fn read_u32(data: &[u8], pos: &mut usize) -> Result<u32> {
-    if *pos + 4 > data.len() {
-        anyhow::bail!("header_col: truncated u32 at offset {}", *pos);
-    }
-    let v = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
-    *pos += 4;
-    Ok(v)
 }
 
 fn write_varint(out: &mut Vec<u8>, mut value: usize) {
@@ -1577,7 +1674,140 @@ fn decompress_raw_fallback(data: &[u8], num_reads: usize) -> Result<Vec<Vec<u8>>
 
 #[cfg(test)]
 mod tests {
+    /// A crafted header-column blob must not be able to force a huge allocation.
+    ///
+    /// The structured (SRA / Casava / generic-token) column decoders called
+    /// `bsc::decompress_parallel`, which is `decompress_parallel_max(usize::MAX)` —
+    /// unbounded. Only the raw fallback was capped. Every one of these columns is a
+    /// FIXED-WIDTH field per record (u32 read numbers, u8 combo index and lane,
+    /// u16/u32 spatial), so the exact decoded size is known from `num_reads` and a
+    /// blob that expands past it is malformed by construction.
+    #[test]
+    fn structured_header_column_decode_is_bounded() {
+        // Drive the SRA encoder directly: the tiered entry point picks whichever tier
+        // is smallest, which is not necessarily the one under test here.
+        let headers: Vec<String> = (0..4_000)
+            .map(|i| format!("@SRR1.{i} A00123:45:HXXX:1:1101:{}:{}", 1000 + i, 2000 + i))
+            .collect();
+        let refs: Vec<&str> = headers.iter().map(|h| h.as_str()).collect();
+        let good = compress_sra(&refs)
+            .expect("encode ok")
+            .expect("these headers are SRA-shaped");
+        assert!(
+            matches!(good[0], 0x01 | 0x04),
+            "expected the SRA tier, got version {:#04x}",
+            good[0]
+        );
+        // Sanity: the untampered blob decodes.
+        decompress_headers_columnar(&good, headers.len()).expect("intact blob must decode");
+
+        // Walk the prologue with the module's OWN readers, then re-emit the blob with
+        // the first column replaced by a BSC "bomb": a tiny payload that expands to
+        // far more than `num_reads x 4` bytes.
+        let body = &good[1..];
+        let mut pos = 0usize;
+        let _name_prefix = read_string(body, &mut pos).unwrap();
+        let _pair_suffix = read_string(body, &mut pos).unwrap();
+        let _combos = read_combo_dict(body, &mut pos).unwrap();
+        let _stored_n =
+            bounded_read::read_u32_le(body, &mut pos, "header_col SRA header count").unwrap();
+        let prologue_end = pos;
+        // Skip the original first column to find where the remaining ones start.
+        let _first = read_compressed_slice(body, &mut pos).unwrap();
+        let rest = &body[pos..];
+
+        let bomb_payload = bsc::compress_parallel_adaptive(&vec![0u8; 1 << 20]).unwrap();
+        let mut tampered = Vec::new();
+        tampered.push(good[0]);
+        tampered.extend_from_slice(&body[..prologue_end]);
+        tampered.extend_from_slice(&(bomb_payload.len() as u32).to_le_bytes());
+        tampered.extend_from_slice(&bomb_payload);
+        tampered.extend_from_slice(rest);
+
+        let err = decompress_headers_columnar(&tampered, headers.len())
+            .expect_err("an over-expanding column must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("exceeds") || msg.contains("cap") || msg.contains("bomb"),
+            "expected an allocation-bound rejection, got: {msg}"
+        );
+    }
+
     use super::*;
+
+    /// BEHAVIOURAL: a column length prefix one byte past what the blob can hold is
+    /// rejected *by the read*, at the cap, not by a slice panic afterwards.
+    ///
+    /// The length is an attacker-chosen `u32` from an untrusted archive and it
+    /// indexes the blob directly. Before the bounded reader, the bound sat on the
+    /// line after the read; now it is the read's own `cap` argument, so the error
+    /// names that field. cap+1 must be refused; cap itself is a payload that fills
+    /// the blob exactly and is covered by the reader's own boundary test.
+    #[test]
+    fn forged_column_length_past_the_blob_is_rejected_at_the_read() {
+        let headers: Vec<String> = (0..1_000)
+            .map(|i| format!("@SRR1.{i} A00123:45:HXXX:1:1101:{}:{}", 1000 + i, 2000 + i))
+            .collect();
+        let refs: Vec<&str> = headers.iter().map(|h| h.as_str()).collect();
+        let good = compress_sra(&refs)
+            .expect("encode ok")
+            .expect("these headers are SRA-shaped");
+        decompress_headers_columnar(&good, headers.len()).expect("intact blob must decode");
+
+        // Walk the prologue to find the first column's length prefix.
+        let body = &good[1..];
+        let mut pos = 0usize;
+        let _name_prefix = read_string(body, &mut pos).unwrap();
+        let _pair_suffix = read_string(body, &mut pos).unwrap();
+        let _combos = read_combo_dict(body, &mut pos).unwrap();
+        let _stored_n =
+            bounded_read::read_u32_le(body, &mut pos, "header_col SRA header count").unwrap();
+
+        // The most a payload here could honestly claim: everything after its own
+        // 4-byte prefix. One more than that is unsatisfiable by construction.
+        let cap = body.len() - pos - std::mem::size_of::<u32>();
+        let mut tampered = good.clone();
+        let prefix_at = 1 + pos; // +1 for the version byte
+        tampered[prefix_at..prefix_at + 4].copy_from_slice(&((cap as u32) + 1).to_le_bytes());
+
+        let err = decompress_headers_columnar(&tampered, headers.len())
+            .expect_err("a column longer than the blob must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("header_col compressed block length") && msg.contains("exceeds"),
+            "expected the bounded read to reject the length itself, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn casava_reconstruct_rejects_huge_count_before_prescan_alloc() {
+        // A crafted Casava block can claim a huge num_reads with tiny per-read
+        // comment/UMI streams. The record-count bound must run BEFORE the comment and
+        // UMI offset pre-scans (each `Vec::with_capacity(num_reads)`), so an untrusted
+        // count is rejected cleanly instead of aborting/overflowing at an alloc site.
+        // `usize::MAX/16` * size_of::<(usize,usize)>() overflows, so an unbounded
+        // pre-scan would panic on capacity overflow — the top-level bound prevents it.
+        let combos = vec!["INSTR:1:FC".to_string()];
+        let d_ci = vec![0u8]; // one combo index → bounds num_reads to 1
+        let (d_ln, d_ti, d_xs, d_ys) = (vec![0u8], vec![0u8, 0], vec![0u8, 0], vec![0u8, 0]);
+        let huge = usize::MAX / 16;
+
+        // per-read comments (common_comment = None → the comment pre-scan runs)
+        let comment_data = vec![0u8];
+        let r = reconstruct_casava_headers(
+            &combos, None, false, &d_ci, &d_ln, &d_ti, &d_xs, &d_ys,
+            Some(&comment_data), None, false, huge,
+        );
+        assert!(r.is_err(), "huge num_reads must be rejected before the comment pre-scan alloc");
+
+        // UMI stream present → the UMI pre-scan runs; same top-level bound guards it.
+        let umi_data = vec![0u8];
+        let r2 = reconstruct_casava_headers(
+            &combos, Some("comment"), true, &d_ci, &d_ln, &d_ti, &d_xs, &d_ys,
+            None, Some(&umi_data), false, huge,
+        );
+        assert!(r2.is_err(), "huge num_reads must be rejected before the UMI pre-scan alloc");
+    }
 
     /// Helper: reference varint serialization of `Vec<Vec<u8>>`, used to compare
     /// the fast-path output of [`decompress_headers_columnar_to_varint_stream`].

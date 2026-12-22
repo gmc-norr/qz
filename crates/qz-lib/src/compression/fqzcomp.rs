@@ -157,7 +157,22 @@ fn fqz_decompressed_size_hint(buf: &[u8]) -> Option<u32> {
 /// Decompress quality scores produced by fqzcomp.
 ///
 /// Returns concatenated quality bytes and per-read lengths.
-pub fn decompress(compressed: &[u8], num_reads: usize) -> Result<(Vec<u8>, Vec<i32>)> {
+///
+/// `max_out` is the caller's bound on the total decompressed quality bytes, and
+/// it MUST be derived from something the caller independently knows — the byte
+/// count the encoder recorded for this block, or the sum of the reads' sequence
+/// lengths. It is not a safety margin to be guessed at.
+///
+/// This used to be a heuristic computed here (`num_reads x 64 KiB`, "far above
+/// any real sequencing read length"). It was wrong in both directions: it
+/// rejected valid long-read (ONT / PacBio) blocks that this crate's own encoder
+/// had just written, and for a large block it still permitted tens of gigabytes.
+/// Only the caller knows the true figure, so only the caller can supply it.
+pub fn decompress(
+    compressed: &[u8],
+    num_reads: usize,
+    max_out: usize,
+) -> Result<(Vec<u8>, Vec<i32>)> {
     if compressed.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -175,14 +190,14 @@ pub fn decompress(compressed: &[u8], num_reads: usize) -> Result<(Vec<u8>, Vec<i
     // DoS guard. The blob begins with htscodecs' big-endian base-128 varint
     // giving the uncompressed size, which `fqz_decompress` mallocs without any
     // bound (the only cap in htscodecs is behind a fuzzing-only flag). Pre-read
-    // that length and reject anything implausibly large for the read count —
-    // quality is one byte per base, and 64 KiB per read is far above any real
-    // sequencing read length. This stops a tiny crafted blob from forcing a
-    // multi-GB allocation (amplified across rayon workers).
+    // that length and reject anything above the caller's `max_out`, so a tiny
+    // crafted blob cannot force a multi-GB allocation (amplified across rayon
+    // workers). The caller derives `max_out` from a recorded byte count or from
+    // the reads' known sequence lengths, so a legitimate long read passes and a
+    // forged size does not.
     match fqz_decompressed_size_hint(compressed) {
         Some(claimed) => {
-            let max_out = (num_reads as u64).saturating_mul(64 * 1024);
-            if claimed as u64 > max_out {
+            if claimed as u64 > max_out as u64 {
                 anyhow::bail!(
                     "fqz_decompress: claimed size {claimed} exceeds bound {max_out} for {num_reads} reads"
                 );
@@ -259,7 +274,8 @@ mod tests {
         ];
         let flags = vec![0u32, FQZ_FREAD2, 0u32, FQZ_FREAD2];
         let compressed = compress_with_flags(&qualities, &flags, 0).unwrap();
-        let (decompressed, lengths) = decompress(&compressed, qualities.len()).unwrap();
+        let total: usize = qualities.iter().map(|q| q.len()).sum();
+        let (decompressed, lengths) = decompress(&compressed, qualities.len(), total).unwrap();
         let mut offset = 0;
         for (i, q) in qualities.iter().enumerate() {
             assert_eq!(lengths[i] as usize, q.len());
@@ -287,11 +303,11 @@ mod tests {
     #[test]
     fn test_decompress_rejects_implausible_size() {
         // The leading big-endian base-128 varint claims ~10M uncompressed bytes
-        // for only 2 reads (bound = 2 * 64 KiB = 128 KiB), so the DoS guard must
-        // reject it before htscodecs allocates anything.
+        // while the caller's bound says 128 bytes, so the DoS guard must reject it
+        // before htscodecs allocates anything.
         // 10_000_000 encoded big-endian base-128: 0x84 0xE2 0xAD 0x00.
         let blob = vec![0x84, 0xE2, 0xAD, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
-        let err = decompress(&blob, 2).unwrap_err();
+        let err = decompress(&blob, 2, 128).unwrap_err();
         assert!(
             err.to_string().contains("exceeds"),
             "expected size-bound rejection, got: {err}"
@@ -306,7 +322,8 @@ mod tests {
             b"ABCDEFGHIJKLMNOPQRSTUVWX",
         ];
         let compressed = compress(&qualities, 1).unwrap();
-        let (decompressed, lengths) = decompress(&compressed, qualities.len()).unwrap();
+        let total: usize = qualities.iter().map(|q| q.len()).sum();
+        let (decompressed, lengths) = decompress(&compressed, qualities.len(), total).unwrap();
 
         let mut offset = 0;
         for (i, q) in qualities.iter().enumerate() {
@@ -326,7 +343,8 @@ mod tests {
             b"IIIIIIIIIIIIIIII",
         ];
         let compressed = compress(&qualities, 0).unwrap();
-        let (decompressed, lengths) = decompress(&compressed, qualities.len()).unwrap();
+        let total: usize = qualities.iter().map(|q| q.len()).sum();
+        let (decompressed, lengths) = decompress(&compressed, qualities.len(), total).unwrap();
 
         let mut offset = 0;
         for (i, q) in qualities.iter().enumerate() {

@@ -159,7 +159,7 @@ mod tests {
     // Legal single-chunk paired directory: R1 H/S/Q (mate 1) + R2 H/S/Q (mate 2),
     // all record_count = 5, R2 header is the independent (Headers/Columnar) variant.
     fn legal_two_mate_chunk() -> ChunkDirectory {
-        ChunkDirectory {
+        ChunkDirectory { fasta_wrap_width: 0, fasta_max_line: 0, final_terminator_len: [1, 1],
             num_reads: 5,
             num_chunks: 1,
             entries: vec![

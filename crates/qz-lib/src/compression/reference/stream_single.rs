@@ -28,14 +28,15 @@ enum RefJobSingle {
         records: Vec<FastqRecord>,
         placed: Vec<Placed>,
         qctx_block_size: usize,
+        layout: crate::io::TextLayout,
     },
 }
 
 /// The pool work fn: encode ONE single-end chunk via `encode_chunk_single`. Returns
 /// the SHARED `RefResult` (single-end reuses paired's result enum — identical shape).
 fn run_ref_job_single(job: RefJobSingle) -> Result<Vec<RefResult>> {
-    let RefJobSingle::Chunk { chunk_index, records, placed, qctx_block_size } = job;
-    let ec = encode_chunk_single(chunk_index, &records, &placed, qctx_block_size)?;
+    let RefJobSingle::Chunk { chunk_index, records, placed, qctx_block_size, layout } = job;
+    let ec = encode_chunk_single(chunk_index, &records, &placed, qctx_block_size, layout)?;
     Ok(vec![RefResult::Chunk { chunk_index, ec }])
 }
 
@@ -49,6 +50,7 @@ fn run_reference_producer_single(
     mapper: &Mapper,
     read_len: usize,
     qctx_block_size: usize,
+    layout: crate::io::TextLayout,
     prefix: Vec<FastqRecord>,
     reader: &mut crate::io::FastqReader<crate::io::fastq::FileReader>,
     chunk_records: usize,
@@ -94,7 +96,7 @@ fn run_reference_producer_single(
         tm.record(RefPhase::Cov, t);
         let t = tm.tick();
         job_tx
-            .send(RefJobSingle::Chunk { chunk_index: *ci, records, placed, qctx_block_size })
+            .send(RefJobSingle::Chunk { chunk_index: *ci, records, placed, qctx_block_size, layout })
             .map_err(|_| anyhow!("reference workers exited"))?;
         tm.record(RefPhase::Send, t);
         *ci += 1;
@@ -121,6 +123,15 @@ fn run_reference_producer_single(
     globals_tx
         .send(RefResult::Globals { imap })
         .map_err(|_| anyhow!("reference writer exited"))?;
+    // One output: the writer stamps this value into BOTH footer slots so nothing can
+    // read an uninitialised one.
+    globals_tx
+        .send(RefResult::Eof {
+            mate: 0,
+            final_terminator_len: reader.final_terminator_len(),
+            nl_len: layout.nl().len() as u8,
+        })
+        .map_err(|_| anyhow!("reference writer exited"))?;
     Ok(())
 }
 
@@ -138,6 +149,7 @@ pub(crate) fn compress_reference_single_streaming(
     let file = std::fs::File::create(&a.output)
         .map_err(|e| anyhow!("create reference archive {}: {e}", a.output.display()))?;
     let mut out: Box<dyn Write + Send> = Box::new(std::io::BufWriter::new(file));
+    let layout = crate::io::peek_text_layout(&a.input[0], false)?;
     let header_size = crate::compression::write_v5_archive_header(
         &mut out,
         0, // encoding_type (Raw)
@@ -145,9 +157,11 @@ pub(crate) fn compress_reference_single_streaming(
         crate::cli::QualityCompressor::Bsc,
         crate::cli::HeaderCompressor::Columnar,
         false, // fasta
+        false, // reference rejects --fasta and --no-quality
         0,     // const_seq_len
         0,     // const_qual_len
         4,     // archive_type = single-end reference
+        layout,
     )? as u64;
 
     let n_workers = std::env::var("QZ_COMPRESS_WORKERS")
@@ -203,6 +217,7 @@ pub(crate) fn compress_reference_single_streaming(
             &mapper,
             read_len,
             qctx_block_size,
+            layout,
             prefix,
             &mut reader,
             chunk_records,
@@ -358,7 +373,7 @@ mod tests {
             chunks
         });
         run_reference_producer_single(
-            &mapper, read_len, qbs, prefix, &mut reader, 2, &job_tx, &res_tx, &abort,
+            &mapper, read_len, qbs, crate::io::TextLayout::default(), prefix, &mut reader, 2, &job_tx, &res_tx, &abort,
         )
         .unwrap();
         drop(job_tx);

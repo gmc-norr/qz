@@ -57,7 +57,10 @@ fn read_qualities(path: &str, n: usize) -> Result<Vec<Vec<u8>>> {
 /// One production-faithful fqzcomp-with-sort encoding of a read set.
 struct Encoded {
     blobs: Vec<Vec<u8>>, // fqz blob per 500K sub-chunk, in sorted order
-    keys_bsc: Vec<u8>,   // BSC'd per-read mean keys (original order) = permutation side channel
+    /// Exact uncompressed quality bytes per blob — the bound `fqzcomp::decompress`
+    /// requires (mirrors what the production fqz frame records).
+    raw_bytes: Vec<usize>,
+    keys_bsc: Vec<u8>, // BSC'd per-read mean keys (original order) = permutation side channel
     n: usize,
 }
 
@@ -82,23 +85,27 @@ fn encode_set(quals: &[&[u8]], flags: Option<&[u32]>) -> Result<Encoded> {
     // Sub-chunk ranges, fqz each in parallel (mirrors production par_chunks).
     let starts: Vec<usize> = (0..n).step_by(FQZCOMP_SUB_CHUNK).collect();
     let (blobs, keys_bsc) = rayon::join(
-        || -> Result<Vec<Vec<u8>>> {
+        || -> Result<Vec<(usize, Vec<u8>)>> {
             starts
                 .par_iter()
                 .map(|&s| {
                     let e = (s + FQZCOMP_SUB_CHUNK).min(n);
-                    match &sorted_flags {
+                    let raw = sorted[s..e].iter().map(|q| q.len()).sum::<usize>();
+                    let blob = match &sorted_flags {
                         Some(sf) => fqzcomp::compress_with_flags(&sorted[s..e], &sf[s..e], 0),
                         None => fqzcomp::compress(&sorted[s..e], 0),
-                    }
+                    }?;
+                    Ok((raw, blob))
                 })
                 .collect()
         },
         || bsc::compress_parallel_adaptive(&keys),
     );
 
+    let (raw_bytes, blobs): (Vec<usize>, Vec<Vec<u8>>) = blobs?.into_iter().unzip();
     Ok(Encoded {
-        blobs: blobs?,
+        blobs,
+        raw_bytes,
         keys_bsc: keys_bsc?,
         n,
     })
@@ -117,10 +124,10 @@ fn decode_set(enc: &Encoded) -> Result<Vec<Vec<u8>>> {
     // Decode all sub-chunks → sorted-order quality strings.
     let mut sorted: Vec<Vec<u8>> = Vec::with_capacity(enc.n);
     let mut produced = 0usize;
-    for blob in &enc.blobs {
+    for (blob, &raw) in enc.blobs.iter().zip(enc.raw_bytes.iter()) {
         let remaining = enc.n - produced;
         let this = remaining.min(FQZCOMP_SUB_CHUNK);
-        let (concat, lengths) = fqzcomp::decompress(blob, this)?;
+        let (concat, lengths) = fqzcomp::decompress(blob, this, raw)?;
         let mut off = 0usize;
         for &l in &lengths {
             let l = l as usize;

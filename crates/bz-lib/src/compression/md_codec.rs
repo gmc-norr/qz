@@ -15,6 +15,7 @@
 //! ref≠consensus exception map shrinks MD ~99%.
 
 use super::streams::{read_varint, write_varint, zigzag_decode, zigzag_encode};
+use crate::limits::MAX_REF_SPAN;
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap};
 
@@ -161,7 +162,16 @@ pub fn ref_span(cigar: &[(u8, u32)]) -> usize {
 /// and CIGAR disagree (caller keeps that read's MD verbatim).
 #[allow(unused_assignments)] // match_left reset after a trailing deletion op
 pub fn recover_ref(cigar: &[(u8, u32)], md: &[u8], seq: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(ref_span(cigar));
+    let span = ref_span(cigar);
+    // Reject a pathological/hostile reference span before the speculative
+    // `Vec::with_capacity(span)`. Returning None makes the caller keep this read's
+    // MD verbatim (lossless), exactly as for any other MD/CIGAR the codec can't
+    // canonicalize. The threshold is shared with the consensus and decode guards
+    // so encode can never accept a span decode refuses -- see `limits::MAX_REF_SPAN`.
+    if span > MAX_REF_SPAN {
+        return None;
+    }
+    let mut out = Vec::with_capacity(span);
     let mut read_idx = 0usize;
     let mut mi = 0usize;
     let mut match_left: i64 = -1; // -1 = read a number next
@@ -192,6 +202,15 @@ pub fn recover_ref(cigar: &[(u8, u32)], md: &[u8], seq: &[u8]) -> Option<Vec<u8>
                         out.push(seq[read_idx]);
                         match_left -= 1;
                     } else {
+                        // The MATCH arm above bounds-checks `read_idx` against SEQ;
+                        // this arm must too. Without it an all-mismatch MD (e.g.
+                        // `MD:Z:0A0A` on a `SEQ=*` record, which samtools writes
+                        // without complaint) walked `read_idx` past the end and
+                        // returned Some(..), and the caller's `regen_md` self-check
+                        // then panicked indexing SEQ.
+                        if read_idx >= seq.len() {
+                            return None;
+                        }
                         if mi >= md.len() || !md[mi].is_ascii_alphabetic() {
                             return None;
                         }
@@ -234,7 +253,13 @@ pub fn recover_ref(cigar: &[(u8, u32)], md: &[u8], seq: &[u8]) -> Option<Vec<u8>
 
 /// Regenerate the MD string from reference bases (ref order) + CIGAR + SEQ.
 /// Matches the SAM-spec form `[0-9]+(([A-Z]|\^[A-Z]+)[0-9]+)*`.
-pub fn regen_md(cigar: &[(u8, u32)], ref_bases: &[u8], seq: &[u8]) -> Vec<u8> {
+///
+/// Returns `None` when the CIGAR walks past the end of `seq` or `ref_bases`, which
+/// means the three inputs disagree. This used to index them unguarded and PANIC:
+/// on encode that aborted the whole compress from inside a rayon worker (exit 1, no
+/// output) on a BAM samtools accepts; on decode it would have panicked on a corrupt
+/// archive instead of reporting one. Both callers treat `None` as "not derivable".
+pub fn regen_md(cigar: &[(u8, u32)], ref_bases: &[u8], seq: &[u8]) -> Option<Vec<u8>> {
     let mut md = Vec::new();
     let mut run: u64 = 0;
     let mut read_idx = 0usize;
@@ -258,6 +283,9 @@ pub fn regen_md(cigar: &[(u8, u32)], ref_bases: &[u8], seq: &[u8]) -> Vec<u8> {
         match op {
             CIG_M | CIG_EQ | CIG_X => {
                 for _ in 0..len {
+                    if ref_idx >= ref_bases.len() || read_idx >= seq.len() {
+                        return None;
+                    }
                     let rb = ref_bases[ref_idx];
                     if seq[read_idx] == rb {
                         run += 1;
@@ -276,6 +304,9 @@ pub fn regen_md(cigar: &[(u8, u32)], ref_bases: &[u8], seq: &[u8]) -> Vec<u8> {
                 run = 0;
                 md.push(b'^');
                 for _ in 0..len {
+                    if ref_idx >= ref_bases.len() {
+                        return None;
+                    }
                     md.push(ref_bases[ref_idx]);
                     ref_idx += 1;
                 }
@@ -285,7 +316,7 @@ pub fn regen_md(cigar: &[(u8, u32)], ref_bases: &[u8], seq: &[u8]) -> Vec<u8> {
         }
     }
     push_num(&mut md, run);
-    md
+    Some(md)
 }
 
 /// Length in bytes of one BAM aux item starting at `a[0]`, or `None` if malformed.
@@ -554,7 +585,82 @@ pub fn insert_item(stripped: &[u8], item: &[u8], index: u32) -> Option<Vec<u8>> 
 
 #[cfg(test)]
 mod tests {
+    /// `recover_ref` must never hand back a reference that `regen_md` cannot consume.
+    ///
+    /// `recover_ref` bounds-checked `read_idx` against SEQ only in its MATCH arm; its
+    /// MISMATCH arm advanced `read_idx` unguarded, so it could return `Some(..)` with
+    /// `read_idx` past the end of SEQ. The encode-path self-check then calls
+    /// `regen_md`, whose `M` arm indexes `seq[read_idx]` unguarded — a PANIC inside a
+    /// rayon par_iter that aborts the whole compress with exit 1 and no output.
+    ///
+    /// Reachable on a BAM samtools writes without complaint: a `SEQ=*` (l_seq 0)
+    /// record that still carries a CIGAR and an all-mismatch MD such as `MD:Z:0A0A`.
+    #[test]
+    fn recover_ref_never_outruns_seq() {
+        // The reproducing record: CIGAR 2M, MD "0A0A", empty SEQ.
+        let cigar = vec![(CIG_M, 2u32)];
+        let md = b"0A0A";
+        let seq: &[u8] = b"";
+        if let Some(rb) = recover_ref(&cigar, md, seq) {
+            // If it still returns Some, regen_md must not panic on it.
+            let _ = regen_md(&cigar, &rb, seq);
+        }
+
+        // Same shape with a shorter-than-CIGAR SEQ, and with soft clips in play.
+        for (cig, mdz, sq) in [
+            (vec![(CIG_M, 4u32)], &b"0A0A0A0A"[..], &b"AC"[..]),
+            (vec![(CIG_S, 2u32), (CIG_M, 3u32)], &b"0A0A0A"[..], &b"AC"[..]),
+            (vec![(CIG_M, 1u32), (CIG_D, 1u32), (CIG_M, 2u32)], &b"0A^C0A0A"[..], &b"A"[..]),
+        ] {
+            if let Some(rb) = recover_ref(&cig, mdz, sq) {
+                let _ = regen_md(&cig, &rb, sq);
+            }
+        }
+    }
+
+    /// `regen_md` must be total: no input may panic it, however inconsistent.
+    #[test]
+    fn regen_md_never_panics_on_short_inputs() {
+        let cigar = vec![(CIG_M, 4u32)];
+        for rb in [&b""[..], b"A", b"AC"] {
+            for sq in [&b""[..], b"A", b"AC"] {
+                let _ = regen_md(&cigar, rb, sq);
+            }
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn recover_ref_rejects_span_over_cap() {
+        // A CIGAR whose reference span exceeds the sanity cap must return None
+        // (caller keeps MD verbatim) rather than driving
+        // `Vec::with_capacity(ref_span(cigar))` from an untrusted, unbounded CIGAR
+        // op length — which can abort the compress process. This all-match record
+        // would round-trip fine (recover_ref returns Some) without the cap; the cap
+        // is what makes it None. Same shared `limits::MAX_REF_SPAN` the decode-side guard reads.
+        let span = MAX_REF_SPAN + 1;
+        let cigar = vec![(CIG_M, span as u32)];
+        let md = span.to_string().into_bytes(); // all-match MD (a single run length)
+        let seq = vec![b'A'; span];
+        assert!(recover_ref(&cigar, &md, &seq).is_none());
+    }
+
+    #[test]
+    fn recover_ref_allows_span_at_cap() {
+        // The other half of the boundary: a record whose span is EXACTLY the cap is
+        // still processed. Paired with `recover_ref_rejects_span_over_cap` this pins
+        // the guard to `span > MAX_REF_SPAN` — a well-under-the-cap span (this test
+        // used to use 8) cannot tell `>` from `>=`, so it would not notice the cap
+        // being tightened by one and silently refusing legitimate records.
+        // Allocates ~64 MiB for `seq` plus ~64 MiB for the recovered reference.
+        let span = MAX_REF_SPAN;
+        let cigar = vec![(CIG_M, span as u32)];
+        let md = span.to_string().into_bytes(); // all-match MD (a single run length)
+        let seq = vec![b'A'; span];
+        let rb = recover_ref(&cigar, &md, &seq).expect("a span exactly at the cap is accepted");
+        assert_eq!(rb.len(), span, "recovered reference covers the whole span");
+    }
 
     #[test]
     fn non_canonical_md_fails_regen_roundtrip() {
@@ -570,16 +676,16 @@ mod tests {
         let seq_bad = b"AAAAAAAA";
         let rb = recover_ref(&cigar, md, seq_bad).expect("recover_ref accepts it");
         assert_ne!(
-            regen_md(&cigar, &rb, seq_bad),
-            md,
+            regen_md(&cigar, &rb, seq_bad).as_deref(),
+            Some(&md[..]),
             "non-canonical MD must NOT round-trip (self-check keeps it verbatim)"
         );
         // A genuine mismatch (read 'C' vs ref 'A') is canonical and round-trips.
         let seq_ok = b"AAAACAAA";
         let rb_ok = recover_ref(&cigar, md, seq_ok).expect("recover_ref");
         assert_eq!(
-            regen_md(&cigar, &rb_ok, seq_ok),
-            md,
+            regen_md(&cigar, &rb_ok, seq_ok).as_deref(),
+            Some(&md[..]),
             "canonical MD round-trips"
         );
     }
@@ -601,7 +707,7 @@ mod tests {
     /// Recover ref then regen MD must reproduce the input MD byte-exact.
     fn roundtrip(cigar: &[(u8, u32)], md: &[u8], seq: &[u8]) {
         let refb = recover_ref(cigar, md, seq).expect("recover_ref");
-        let regen = regen_md(cigar, &refb, seq);
+        let regen = regen_md(cigar, &refb, seq).expect("regen_md");
         assert_eq!(
             regen,
             md,

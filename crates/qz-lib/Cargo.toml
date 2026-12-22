@@ -12,6 +12,11 @@ name = "qz_lib"
 [features]
 default = []
 cuda = []
+# Test-only instrumentation: counts disk reads of the archive type so the
+# "one classification per operation" contract can be measured, not asserted.
+# `#[cfg(test)]` cannot serve here -- integration tests link the library as an
+# ordinary dependency, so its test cfg is off for them.
+test-probes = []
 
 [dependencies]
 strobealign = { path = "../strobealign" }
@@ -33,6 +38,7 @@ serde_repr.workspace = true
 
 [dev-dependencies]
 proptest = "1"
+roundtrip-oracle.workspace = true
 
 [build-dependencies]
 cc.workspace = true

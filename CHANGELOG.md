@@ -2,6 +2,206 @@
 
 ## Unreleased
 
+### Changed: `--ultra` compresses several big blocks at once
+
+The streaming engine pinned ultra to one block at a time, so `--ultra` used about 5 cores
+whatever the machine. That lost the bounded-concurrency rule e6202c9 gave the codec, which
+a streaming job (one block per call) can no longer reach. Ultra now compresses several
+big blocks at once: up to `threads / 12`, at most 6 / 5 / 3 for levels 1 / 2 / 3, and no
+more than its memory estimate for the input keeps inside the level's `--help` figure
+(8 / 12 / 17 GB of 10^9 bytes). The estimate uses the size of the first chunk read, so
+long reads get fewer blocks than short ones, and an explicit level never runs more than
+4 / 3 / 2. Below `-t 24` nothing changes. The archive is byte-identical at every count.
+
+When even one block is estimated over the figure (very long reads), qz now says so before
+compressing and runs one block at a time; before, it went over silently.
+
+`--ultra 0` picks the level exactly as before, then fits the count the same way under its
+memory budget. `QZ_COMPRESS_WORKERS` can lower ultra's count and cannot raise it.
+`--help` now gives a figure for level 2 (~12 GB).
+
+Measured on 2 x Xeon Gold 6254 (72 threads), one block at a time against the new rule
+(wall, then peak RSS in GB):
+
+| Level | File | Blocks at once | Wall s | Peak GB |
+|---|---|---|---|---|
+| 1 | 10M reads, 150 bp | 3 | 66.0 -> 26.4 | 2.94 -> 4.80 |
+| 2 | 10M reads, 150 bp | 3 | 65.2 -> 29.6 | 4.92 -> 7.49 |
+| 3 | 10M reads, 150 bp | 2 | 68.6 -> 41.9 | 7.78 -> 12.19 |
+| 1 | 30M reads, 150 bp | 3 | 187.6 -> 71.1 | 2.85 -> 4.81 |
+| 2 | 30M reads, 150 bp | 3 | 191.3 -> 74.5 | 4.86 -> 7.63 |
+| 3 | 30M reads, 150 bp | 2 | 197.7 -> 113.3 | 6.66 -> 11.97 |
+| 1 | 2.5M FASTA reads, 1,200 bases | 2 | 80.2 -> 46.2 | 6.16 -> 7.68 |
+| 2 | 2.5M FASTA reads, 1,200 bases | 2 | 85.3 -> 50.5 | 8.05 -> 10.18 |
+| 3 | 2.5M FASTA reads, 1,200 bases | 2 | 87.1 -> 50.5 | 10.62 -> 15.44 |
+
+### Changed (BREAKING, on-disk): paired cluster archives now carry `archive_type = 5`
+
+A paired cluster archive used to declare its paired-ness in `ClusterMeta.kind`, in the
+footer — so "how many mates does this archive hold?" could not be answered without reading
+the footer, while every other mode answers it from the 4-byte front header. Paired cluster
+now has its own front-header `archive_type = 5`; single-end cluster keeps `3`. `ClusterMeta`
+loses `kind`, becomes version 2, and reserves byte 1 so the struct stays 28 bytes with no
+offset moved.
+
+qz is unreleased, so there is no compatibility shim: a version-1 cluster archive is now
+rejected loudly. Real pre-change archives are committed as fixtures under
+`crates/qz-lib/tests/fixtures/cluster_v1/` so the rejection is tested against the actual
+28-byte parse rather than a constructed struct.
+
+Eleven sites read the archive-type byte. The compiler finds the equality tests; it does not
+find the ones that take a `u8` and reject at runtime. `qz merge` was one of those and would
+have told the user "unknown archive_type 5" about an archive qz itself had just written.
+
+### Changed: one `ArchiveKind` enum is now the only place the archive type is read from disk
+
+`ArchiveKind::of` replaces four chained `is_*_archive` predicates, each of which was its own
+`open` + 4-byte read. It returns `Result<Option<ArchiveKind>>` because two answers are real
+and a six-variant total function cannot express either: stdin (there is no path to read) and
+a legacy or non-v5 file.
+
+`decompress`, `decompress_interleaved`, `decompress_to_writer` and `verify` gained
+`_with_kind` forms so a caller that has already classified does not classify again; the
+path-taking originals are thin wrappers that resolve once and delegate. The four
+`bail!("unknown v5 archive_type")` arms are gone — `FixedHeader::parse_v5` was already the
+backstop and its message names the valid types.
+
+Measured through the Python binding: a plain single-end decompress drops from 13 `open`
+calls to 10 (four classifications to one), paired-split from 16 to 15. The claim is pinned
+by a read-count probe behind the `test-probes` feature, run in CI, rather than asserted in a
+comment.
+
+### Changed: one block-frame parser
+
+The v5 block frame is `[block_len: u32][record_count: u32][crc32: u32][payload]`. That
+12-byte header was decoded by hand in seven places, each guarding the 12-byte minimum
+differently — the bug class that already produced one real defect, where a `<= 12` byte
+frame fell through to the same arm as a legally absent size table and silently disabled deep
+verify's row cross-check.
+
+`parse_block_frame_prefix` (stream form) is now the primitive and `parse_block_frame` is
+"prefix, then reject any tail". Both accept a 12-byte frame — `block_len == 0`, empty
+payload — because reference emits exactly that for a chunk with no edits, measured on a real
+archive. Rejecting it would have rejected valid archives; the "a table that is present must
+carry at least one row" rule is payload semantics and stays in the size-table reader.
+
+The bound is `block_len > rest.len()`, never `12 + block_len`, so there is no overflow window
+on a hostile length field.
+
+### Changed: one fast-verify walker
+
+Paired, reference paired, reference single and cluster each walked `dir.entries`
+themselves. They now share `fast_verify_walk`, which seeks, reads, calls a per-mode
+decomposer, cross-checks the record count and returns statistics; each mode still builds its
+own `VerifyResult`. Single-end's `verify_fast` is deliberately excluded — it walks a
+`DecodePlan`, not directory entries, and runs a `validate_indices` check no other mode
+performs.
+
+Nothing observable moved: a snapshot test pins all twelve deterministic `VerifyResult` fields
+for five modes as hardcoded literals, and every reported number is unchanged.
+
+Two guards deleted along the way were provably unreachable — dominated by
+`validate_paired_directory` and `validate_reference_directory` respectively, and proven dead
+because deleting them left the whole suite green. Cluster's looks similar but is genuinely
+live (`validate_cluster_directory` only sums `ClusteredSeq` counts), so it stayed, and its
+two error messages are now pinned by a test.
+
+
+### Fixed: `bz --config` chunk_size / compress_window were dropped in silence
+
+`apply_level` runs on every compress path and unconditionally pins `chunk_size` and
+`compress_window` from the level preset, so a `--config` that sets either was discarded
+without a word — the same failure mode `deny_unknown_fields` exists to prevent: the run
+looks like it honoured the config and quietly uses something else.
+
+The preset still wins (levels are the contract, and the NUMA compress RSS bound depends on
+`compress_window` being pinned rather than resolved per worker process). But the override
+is now reported: `overridden_by_level` returns the clobbered keys and `apply_level` warns
+for each. The default `compress_window: 0` also carried a false comment claiming
+`resolve_pipeline_window` picks it "by cores + RAM"; in practice `apply_level` pins a preset
+first, so that branch is unreachable from any normal compress. The comment now says so.
+
+Explicit-vs-default is told apart by comparing against `AdvancedOptions::default()`, which
+only works while no default coincides with a preset value — a test pins that premise.
+
+### Fixed: `--ultra 0` picked level 3 at a budget that had just rejected level 2
+
+The auto-select RAM model multiplied by `compress_window`, which *drops* from 2 at level 2
+to 1 at level 3. That made it non-monotonic: level 3 (750 MiB BSC blocks, 5M-record chunks)
+estimated 9.5 GB — exactly as cheap as level 1 (188 MiB blocks) — while level 2 estimated
+12.5 GB. So on a box with 9.5-12.5 GB of budget and >=8 cores, auto-select rejected level 2
+as too big and then happily selected level 3, which is strictly larger. Level 2 was
+unreachable from any budget on >=8 cores.
+
+`compress_window` is not ultra's concurrency (ultra is single-worker by construction, and
+`ChunkedMode::Ultra`'s copy of the field is never read anywhere), so it is gone from the
+model. The estimate is now the in-flight chunk plus the one big block's libsais workspace,
+sized with the same `WORKSPACE_FACTOR` the non-ultra worker gate already uses. Both terms
+rise with level, so the model is strictly increasing and every level is reachable. Level 3
+now asks for ~15.1 GB rather than ~9.5 GB.
+
+The selection policy is split out as `select_ultra_level(budget, cores)` so it is testable
+without the `/proc/meminfo` probe.
+
+### Fixed: the empty-read error named a remedy you could not type
+
+A zero-length read is valid FASTQ and fqzcomp cannot encode one. `Auto` only samples chunk
+0, and the resolved quality codec is committed to the front header there, so an empty read
+appearing LATER still reaches the fqz encoder and fails. The error told the user to set
+`CompressConfig.quality_compressor = QualityCompressor::Bsc` — a Rust path, not something
+`--config` accepts (`QualityCompressor` is `Deserialize_repr`, so the config takes the
+discriminant). It also did not mention `const_lengths`, which the same input usually trips
+first, nor that `--cluster` / `--reference` pin fqzcomp and cannot use the remedy at all.
+
+The message now names `--config '{"quality_compressor": 1}'`, mentions `"const_lengths":
+false`, and says the remedy does not reach cluster/reference. An integration test compresses
+100,001 clean records (enough that `Auto` really does choose fqzcomp) followed by an empty
+read in the next chunk, and asserts the named remedy round-trips it byte-identically.
+
+### Fixed: dropping quality produced invalid FASTQ; `--no-quality` is now `--to-fasta`
+
+`--no-quality` / `-q discard` emitted a four-line FASTQ record with an EMPTY quality line
+under a non-empty sequence. That is not valid FASTQ — a quality line must match its
+sequence length — so **qz could not read back its own output**, while both verify modes
+reported OK because the decoded-size table agreed with the (wrong) formatter.
+
+A quality-less archive is now a FASTA archive: it sets `FLAG_FASTA`, and decompresses to
+`>id` + sequence. The id sigil is swapped to `>` in `assemble_fastq_record`, the single
+place that knows it is emitting FASTA, so stored bytes and every seek offset are unchanged
+in length. Both the single-end and paired decoded-size tables were switched to the FASTA
+shape — the previous "quality length is 0" form still counted the `+` line and four line
+terminators, over-sizing every offset.
+
+The flag is renamed **`--to-fasta`** so the name says what you get; `--no-quality` remains
+as an alias, and `-q discard` is unchanged. Only single-end and paired accept it (reference
+and cluster reject it already), and `--fasta` input already implied it.
+
+One golden drifted (`m_no_quality`): same archive length, flags byte `0x02` -> `0x06`.
+
+### Build: a portable build needs BOTH CPU knobs, and says so if you set only one
+
+`QZ_TARGET_CPU` governs the bundled **C/C++** only. The committed `.cargo/config.toml` pins
+the **Rust** half to `-C target-cpu=native`, so setting `QZ_TARGET_CPU` alone produced a
+half-portable binary — portable C/C++, native Rust — that still dies with `SIGILL` on an
+older CPU than the build host. Cargo lets `RUSTFLAGS` override the config file, so a
+distribution build is both:
+
+```
+QZ_TARGET_CPU=x86-64-v2 RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release
+```
+
+`build.rs` now emits a `cargo:warning` when `QZ_TARGET_CPU` names a non-native target and the
+effective `RUSTFLAGS` do not name the same one, rather than silently producing a binary that
+only looks portable. (Cargo passes the config file's own `target-cpu=native` to the build
+script, so the check compares targets rather than merely looking for the flag.)
+
+### Fixed: a reference FASTA with zero contigs panicked the index builder
+
+`make_randstrobes_parallel` computed `references.len() - 1`, which underflows on an empty
+slice — a debug build panicked with "attempt to subtract with overflow" before any index was
+built. Now `saturating_sub`, covered by `test_index_zero_contigs` (distinct from the existing
+one-contig-with-empty-sequence test).
+
 ### Docs: README usage rework + third-party license file
 
 Reworked the README for usability and publish-readiness: the Quickstart now leads with
@@ -150,26 +350,39 @@ single/paired (5.23× / 5.12×), and BAM (1.00× — re-gzip of already-BGZF dat
 tables so every dataset has a generic-gzip floor for comparison (script
 `benchmarks/bench_pigz_all.sh`; all round-trip `OK`).
 
-### GPU: `--gpu auto|off|require` flag (cuda builds only) + `QZ_GPU` runtime toggle
+### GPU: optional runtime plugin makes the DEFAULT binary GPU-capable, and `--gpu` works everywhere
 
-A `--features cuda` build now exposes `--gpu` on `qz compress`/`decompress` (and `bz`'s
-`compress`/`decompress`/`extract`): `auto` uses the GPU BWT with per-block CPU fallback, `off`
-forces the CPU BWT, `require` errors at startup if no usable CUDA device is present. The flag
-is **absent from the default CPU build** (`#[cfg(feature = "cuda")]`), so `--help` only
-advertises GPU control on a binary that can actually do it, and passing `--gpu` to a CPU build
-is a clean "unexpected argument" error. Backed by a `QZ_GPU` env var (`off`/`0`/`false` = CPU
-BWT) which the flag sets — so the choice propagates to `--numa` worker *processes* through the
+The default binary links **no CUDA** and runs anywhere, but now picks up the GPU **inverse
+BWT** at runtime if an optional `libqz_gpu.so` is loadable (build it with
+`scripts/build-gpu-plugin.sh`; place it next to the binary or point `QZ_GPU_PLUGIN` at it).
+Measured **-13.9% wall / -19.3% host RAM** on a deep `qz verify` of a 1.34 GB archive. This
+path is **decode-only** by design: compression stays on the CPU, because the GPU is a measured
+2.3x compress regression for `bz`, and libbsc's in-place forward-BWT retry is not safe against
+a mid-call CUDA fault. A `--features cuda` build still statically links libcubwt and uses the
+GPU for the forward BWT too. Implemented by interposing libcubwt's five `extern "C"` symbols
+and `dlopen`-ing the plugin behind them — **no patch to vendored libbsc**, which supplies the
+CPU fallback itself.
+
+Consequently `--gpu auto|off|require` is **present in every build** — on `compress`,
+`decompress` **and `verify`** for both `qz` and `bz` (an earlier draft of this entry said the
+flag was cuda-only and absent from CPU builds; that is no longer true). `auto` uses the GPU
+BWT with per-block CPU fallback, `off` forces the CPU BWT, `require` errors at startup if no
+usable backend is present — reporting *which* reason (no plugin found / plugin loaded but no
+usable device / disabled by `QZ_GPU`), since the fixes differ. `require` is refused up front on
+`compress` in the default build, where the decode-only plugin means the guarantee can never be
+met. `--fast` verify skips the check entirely (it never invokes BSC). Backed by a `QZ_GPU` env
+var (`off`/`0`/`false` = CPU BWT) which the flag sets — so the choice propagates to `--numa` worker *processes* through the
 inherited environment. `--gpu auto` (the default) *respects* an externally-exported `QZ_GPU`
 (it leaves the env untouched); `--gpu off`/`require` override it. Output is **byte-identical**
 across `--gpu off`, `--gpu auto`, and a plain CPU build (verified by md5: GPU only selects the
 BWT backend, never the archive bytes).
 
-`qz` defaults to `auto` (GPU on, preserving prior cuda-build behavior). **`bz` defaults to
-`off`** — GPU regresses bz (its many small BSC blocks serialize through the single GPU, while
+`qz` defaults to `auto` (GPU on where a backend exists). **`bz` defaults to `off`** — GPU regresses bz (its many small BSC blocks serialize through the single GPU, while
 the CPU path parallelizes them across cores), and bz is quality-dominated (fqz, which the GPU
 cannot touch), so there is no block-size retune that would make GPU pay off; `--gpu auto`/
-`require` opt back in. This is orthogonal to the separate "a cuda binary won't load without the
-CUDA runtime" property — the CPU build remains the portable default.
+`require` opt back in. bz's flag is an `Option`, so "omitted" stays distinct from an explicit
+`--gpu off`: an exported `QZ_GPU` still wins when the flag is absent, while the flag always
+wins when given.
 
 ### Reference compress: `QZ_REF_TIMING` phase-split diagnostic + two deferred levers resolved DUD
 

@@ -1,0 +1,58 @@
+# Fuzzing harness for qz/bz decode. This is its OWN workspace root (see the
+# `[workspace]` table below) and the repository root `Cargo.toml` lists it under
+# `exclude`, so `cargo build/clippy/test --workspace` never sees it. That is
+# deliberate: `libfuzzer-sys` and the sanitizer build flags must not reach
+# qz-lib, bz-lib, qz-cli or bz-cli, not even as a dev-dependency.
+[package]
+name = "qz-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+qz-lib = { path = "../crates/qz-lib" }
+bz-lib = { path = "../crates/bz-lib" }
+
+# Only the seed builder (`examples/make_seeds.rs`) needs these: it writes the tiny
+# FASTQ/BAM fixtures the corpus is grown from. The fuzz targets themselves link
+# neither. `noodles` is already a dependency of bz-lib, so this adds no build cost.
+[dev-dependencies]
+noodles = { version = "0.104", features = ["bam", "sam", "bgzf"] }
+anyhow = "1.0"
+tempfile = "3.13"
+
+# Use independent workspace for fuzzers
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "qz_decompress"
+path = "fuzz_targets/qz_decompress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "qz_verify"
+path = "fuzz_targets/qz_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bz_decompress"
+path = "fuzz_targets/bz_decompress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bz_verify"
+path = "fuzz_targets/bz_verify.rs"
+test = false
+doc = false
+bench = false

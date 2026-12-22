@@ -668,9 +668,16 @@ pub(crate) fn emit_decoded_sizes_global<W: std::io::Write + ?Sized>(
 /// FASTQ (`@id\nseq\n+\nqual\n`), so this is byte-exact to what the decoder writes —
 /// the single source feeding the per-chunk `ChunkDecodedSizes` table.
 #[inline]
-fn ref_record_decoded_len(rec: &crate::io::FastqRecord) -> u64 {
+fn ref_record_decoded_len(rec: &crate::io::FastqRecord, layout: crate::io::TextLayout) -> u64 {
     let qual = rec.quality.as_deref().map_or(0, |q| q.len());
-    crate::compression::decompress_impl::fastq_output_len(false, rec.id.len(), rec.sequence.len(), qual)
+    crate::compression::decompress_impl::fastq_output_len(
+        false,
+        layout,
+        rec.id.len(),
+        rec.sequence.len(),
+        qual,
+        layout.nl().len(),
+    )
 }
 
 /// Encode one chunk (both mates) into a self-contained [`EncodedChunk`]. A PURE
@@ -683,6 +690,7 @@ pub(crate) fn encode_chunk(
     chunk: &[(crate::io::FastqRecord, crate::io::FastqRecord)],
     placed: &[(Placed, Placed)],
     qctx_block_size: usize,
+    layout: crate::io::TextLayout,
 ) -> Result<EncodedChunk> {
     let n = placed.len();
     // Headers + qualities are BORROWED from `chunk` (which outlives this fn),
@@ -763,8 +771,8 @@ pub(crate) fn encode_chunk(
     // Per-mate decoded output bytes (byte-exact to the decoder's FASTQ formatter).
     let mut decoded_output_bytes = [0u64; 2];
     for (r1, r2) in chunk.iter() {
-        decoded_output_bytes[0] += ref_record_decoded_len(r1);
-        decoded_output_bytes[1] += ref_record_decoded_len(r2);
+        decoded_output_bytes[0] += ref_record_decoded_len(r1, layout);
+        decoded_output_bytes[1] += ref_record_decoded_len(r2, layout);
     }
     Ok(EncodedChunk { bytes, entries, decoded_output_bytes })
 }
@@ -779,6 +787,7 @@ pub(crate) fn encode_chunk_single(
     chunk: &[crate::io::FastqRecord],
     placed: &[Placed],
     qctx_block_size: usize,
+    layout: crate::io::TextLayout,
 ) -> Result<EncodedChunk> {
     let n = placed.len();
     let mut hdrs: Vec<&[u8]> = Vec::with_capacity(n);
@@ -806,7 +815,7 @@ pub(crate) fn encode_chunk_single(
     // Single-end: mate-1 decoded output bytes; mate-2 is 0 (no R2).
     let mut decoded0 = 0u64;
     for rec in chunk.iter() {
-        decoded0 += ref_record_decoded_len(rec);
+        decoded0 += ref_record_decoded_len(rec, layout);
     }
     Ok(EncodedChunk { bytes, entries, decoded_output_bytes: [decoded0, 0] })
 }
@@ -1365,6 +1374,15 @@ pub(crate) fn stream_globals(
     cur: &mut u64,
     entries: &mut Vec<ChunkDirEntry>,
 ) -> Result<()> {
+    // L4 measurement (observational): per-global split, gated on QZ_REF_TIMING so the
+    // shipped path takes no clock reads. Which of the four dominates decides the fix —
+    // the MERGE discards PackedBacking and NBitmap and re-derives them over the union
+    // imap (merge.rs reads only IntervalMap and the ReferenceMeta digest from a shard).
+    let timed = std::env::var_os("QZ_REF_TIMING").is_some();
+    let mark = || timed.then(std::time::Instant::now);
+    let mut split: Vec<(&str, f64)> = Vec::new();
+    let t0 = mark();
+
     // --- PackedBacking: stream block-at-a-time straight through `out`.
     let bases = {
         let mut cw = CountingWriter { inner: out, written: 0 };
@@ -1380,6 +1398,8 @@ pub(crate) fn stream_globals(
         );
         b
     };
+    if let Some(t) = t0 { split.push(("packed_backing", t.elapsed().as_secs_f64())); }
+    let t1 = mark();
 
     // --- N-bitmap: stream block-at-a-time straight through `out`.
     {
@@ -1388,6 +1408,8 @@ pub(crate) fn stream_globals(
         let written = cw.written;
         push_global_entry(cur, entries, RefRole::NBitmap, CODEC_BSC, written, bases);
     }
+    if let Some(t) = t1 { split.push(("nbitmap", t.elapsed().as_secs_f64())); }
+    let t2 = mark();
 
     // --- IntervalMap block-stream (small; build in a Vec then write).
     {
@@ -1405,6 +1427,8 @@ pub(crate) fn stream_globals(
             interval_count,
         )?;
     }
+    if let Some(t) = t2 { split.push(("intervalmap", t.elapsed().as_secs_f64())); }
+    let t3 = mark();
 
     // --- ReferenceMeta block-stream (small; build in a Vec then write).
     {
@@ -1421,6 +1445,19 @@ pub(crate) fn stream_globals(
             &s,
             num_refs,
         )?;
+    }
+
+    if let Some(t) = t3 { split.push(("refmeta", t.elapsed().as_secs_f64())); }
+    if timed {
+        let total: f64 = split.iter().map(|(_, d)| d).sum();
+        let parts: Vec<String> = split
+            .iter()
+            .map(|(n, d)| format!("{n}={d:.3}s({:.0}%)", 100.0 * d / total.max(1e-9)))
+            .collect();
+        eprintln!(
+            "[QZ_REF_TIMING] stream_globals split: total={total:.3}s {}",
+            parts.join(" ")
+        );
     }
 
     // (FallbackPool is per-(chunk,mate), written inline during encode — nothing to
@@ -1695,7 +1732,7 @@ mod encode_mate_single_tests {
             Placed::Fallback,
         ];
         let chunk = vec![rec(b"ACGT"), rec(b"TTTT")];
-        let ec = encode_chunk_single(0, &chunk, &placed, 64).unwrap();
+        let ec = encode_chunk_single(0, &chunk, &placed, 64, crate::io::TextLayout::default()).unwrap();
         assert!(!ec.bytes.is_empty());
         // Every entry is mate 1 and offsets are within the chunk byte payload.
         assert!(ec.entries.iter().all(|e| e.mate == 1));
@@ -1707,3 +1744,323 @@ mod encode_mate_single_tests {
     }
 }
 
+
+#[cfg(test)]
+mod l4_globals_rss_bench {
+    use super::*;
+    use crate::compression::reference::backing::{Interval, IntervalMap};
+
+    /// Peak resident bytes of THIS process, from `/proc/self/status` `VmHWM`.
+    /// High-water, so it only ever rises — the delta across a call is what that call
+    /// added on top of everything already resident. Read from /proc rather than a
+    /// Rust allocator hook on purpose: libbsc allocates through C `malloc`, which
+    /// bypasses mimalloc's accounting entirely (`finding_htscodecs_fqz_tls_arena_leak`).
+    fn peak_rss_kb() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("VmHWM:"))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok())
+            .unwrap()
+    }
+
+    /// Real chr20 bases, truncated/padded to `bases`, fully covered by the imap.
+    ///
+    /// An earlier version of this bench used `ACGT` repeated. BSC crushed that to 807
+    /// bytes, which made the ratio comparison — the whole reason the bench reports
+    /// `bytes` — completely vacuous, and put the timings in doubt too since BSC's cost
+    /// depends on content. A block-size comparison MUST run on real DNA.
+    pub(super) fn load_chr20_pub() -> Vec<u8> {
+        load_chr20()
+    }
+
+    fn load_chr20() -> Vec<u8> {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../real_data/chr20.fa");
+        let raw = std::fs::read(path).expect("real_data/chr20.fa is required for this bench");
+        let mut seq = Vec::with_capacity(raw.len());
+        for line in raw.split(|&b| b == b'\n') {
+            if !line.starts_with(b">") {
+                seq.extend(line.iter().filter(|b| !b.is_ascii_whitespace()));
+            }
+        }
+        // Drop leading/trailing telomeric N runs: they are not representative content
+        // and dominate a truncated prefix.
+        let start = seq.iter().position(|&b| b != b'N' && b != b'n').unwrap_or(0);
+        seq.drain(..start);
+        seq
+    }
+
+    fn synth(bases: u64) -> (Vec<strobealign::io::fasta::RefSequence>, IntervalMap) {
+        let chr = load_chr20();
+        let mut seq = Vec::with_capacity(bases as usize);
+        while (seq.len() as u64) < bases {
+            seq.extend_from_slice(&chr);
+        }
+        seq.truncate(bases as usize);
+        let refs = vec![strobealign::io::fasta::RefSequence {
+            name: "synth".to_string(),
+            sequence: seq,
+        }];
+        let imap = IntervalMap::from_intervals(vec![Interval {
+            ref_id: 0,
+            ref_start: 0,
+            length: bases,
+        }])
+        .unwrap();
+        (refs, imap)
+    }
+
+    /// Sink that counts bytes instead of discarding them, so the same run reports the
+    /// SIZE each variant produces. The two use different block sizes
+    /// (`BACKING_BLOCK_BASES` 100M vs `MERGE_BACKING_BLOCK_BASES` 8M), and a smaller
+    /// BSC block compresses slightly worse — so speed here is bought with ratio, and
+    /// ratio is the thing qz exists to optimise. Measure it, don't assume it is
+    /// "negligible".
+    struct Counting(u64);
+    impl std::io::Write for Counting {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len() as u64;
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run(parallel: bool, bases: u64) {
+        let (refs, imap) = synth(bases);
+        let mut cur = 0u64;
+        let mut entries = Vec::new();
+        let mut sink = Counting(0);
+        let before = peak_rss_kb();
+        let t = std::time::Instant::now();
+        if parallel {
+            stream_globals_parallel(&mut sink, &imap, &refs, &mut cur, &mut entries).unwrap();
+        } else {
+            stream_globals(&mut sink, &imap, &refs, &mut cur, &mut entries).unwrap();
+        }
+        let secs = t.elapsed().as_secs_f64();
+        let after = peak_rss_kb();
+        println!(
+            "L4RSS variant={} bases={} bytes={} rss_before_mb={} rss_after_mb={} delta_mb={} secs={:.3}",
+            if parallel { "parallel" } else { "serial" },
+            bases,
+            sink.0,
+            before / 1024,
+            after / 1024,
+            (after.saturating_sub(before)) / 1024,
+            secs
+        );
+        assert_eq!(entries.len(), 4, "must push exactly the 4 global entries");
+    }
+
+    // Each variant runs in its OWN process (`--exact`), because VmHWM is a per-process
+    // high-water mark: running both in one process would report the max of the two for
+    // whichever ran second, hiding the difference this measures.
+    #[test]
+    #[ignore = "L4 RSS bench; run with --exact --ignored --nocapture"]
+    fn l4_rss_serial_1g() {
+        run(false, 1_000_000_000);
+    }
+
+    #[test]
+    #[ignore = "L4 RSS bench; run with --exact --ignored --nocapture"]
+    fn l4_rss_parallel_1g() {
+        run(true, 1_000_000_000);
+    }
+
+    #[test]
+    #[ignore = "L4 RSS bench; run with --exact --ignored --nocapture"]
+    fn l4_rss_serial_chr20() {
+        run(false, 64_000_000);
+    }
+
+    #[test]
+    #[ignore = "L4 RSS bench; run with --exact --ignored --nocapture"]
+    fn l4_rss_parallel_chr20() {
+        run(true, 64_000_000);
+    }
+}
+
+#[cfg(test)]
+mod l4_codec_bench {
+    use super::l4_globals_rss_bench::load_chr20_pub as load_chr20;
+    use crate::compression::bsc;
+
+    /// Pack bases 2-bit exactly as `stream_packed_backing` does (backing.rs:806-817):
+    /// A/C/G/T → 0..3, anything else → 0 (the N-bitmap carries N separately).
+    fn pack(seq: &[u8]) -> Vec<u8> {
+        let mut packed = vec![0u8; seq.len().div_ceil(4)];
+        for (i, &b) in seq.iter().enumerate() {
+            let code: u8 = match b {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                b'T' => 3,
+                _ => 0,
+            };
+            packed[i / 4] |= code << (2 * (i % 4));
+        }
+        packed
+    }
+
+    /// Compare the three codecs the backing block could use, on the REAL packed bytes.
+    /// `bsc::compress` (what ships today) is the STATIC coder, single-threaded. There is
+    /// no static MT entry point, so going multithreaded also means going adaptive —
+    /// which is documented as compressing BETTER. This measures whether that is true
+    /// here, i.e. whether MT is free, a trade, or a win.
+    #[test]
+    #[ignore = "L4 codec bench; run with --exact --ignored --nocapture"]
+    fn l4_codec_compare() {
+        let chr = load_chr20();
+        let packed = pack(&chr);
+        println!(
+            "L4CODEC input bases={} packed_bytes={} ({:.1} MiB)",
+            chr.len(),
+            packed.len(),
+            packed.len() as f64 / (1024.0 * 1024.0)
+        );
+
+        let mut base = 0usize;
+        for (name, f) in [
+            ("static_st  (SHIPS TODAY)", bsc::compress as fn(&[u8]) -> anyhow::Result<Vec<u8>>),
+            ("adaptive_st", bsc::compress_adaptive_no_lzp),
+            ("adaptive_mt", bsc::compress_adaptive_mt_no_lzp),
+        ] {
+            let t = std::time::Instant::now();
+            let out = f(&packed).unwrap();
+            let secs = t.elapsed().as_secs_f64();
+            if base == 0 {
+                base = out.len();
+            }
+            println!(
+                "L4CODEC {name:<26} bytes={:<10} vs_shipped={:+.3}%  secs={secs:.3}",
+                out.len(),
+                100.0 * (out.len() as f64 - base as f64) / base as f64
+            );
+            // Every variant must round-trip: a faster codec that cannot be decoded is
+            // not a candidate. libbsc's MT-BWT is known to corrupt small degenerate
+            // blocks (finding_ultra_mtbsc_degenerate_corruption), so this is the check
+            // that would catch it rather than a ratio table that looks fine.
+            let back = bsc::decompress(&out).expect("must decompress");
+            assert_eq!(back, packed, "{name} did not round-trip");
+        }
+    }
+
+    /// Does `adaptive_mt` EVER miscompress the real backing block? One clean
+    /// round-trip is not evidence against an INTERMITTENT bug, so run it many
+    /// times and also check the bytes are stable run-to-run.
+    /// `QZ_L4_REPEATS` overrides the count (default 50).
+    #[test]
+    #[ignore = "L4 codec bench; run with --exact --ignored --nocapture"]
+    fn l4_mt_repeat_chr20() {
+        let chr = load_chr20();
+        let packed = pack(&chr);
+        let n: usize = std::env::var("QZ_L4_REPEATS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(50);
+        let mut first: Option<Vec<u8>> = None;
+        let mut roundtrip_failures = 0usize;
+        let mut byte_diffs = 0usize;
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            let out = bsc::compress_adaptive_mt_no_lzp(&packed).unwrap();
+            match &first {
+                None => first = Some(out.clone()),
+                Some(f) => {
+                    if *f != out {
+                        byte_diffs += 1;
+                        println!("L4MT run {i}: output DIFFERS from run 0 ({} vs {} bytes)", out.len(), f.len());
+                    }
+                }
+            }
+            match bsc::decompress(&out) {
+                Ok(back) if back == packed => {}
+                Ok(back) => {
+                    roundtrip_failures += 1;
+                    println!("L4MT run {i}: ROUND-TRIP MISMATCH ({} bytes back, want {})", back.len(), packed.len());
+                }
+                Err(e) => {
+                    roundtrip_failures += 1;
+                    println!("L4MT run {i}: DECOMPRESS ERROR {e}");
+                }
+            }
+        }
+        println!(
+            "L4MT chr20 packed={} MiB runs={n} roundtrip_failures={roundtrip_failures} byte_diffs={byte_diffs} total_secs={:.1}",
+            packed.len() / (1024 * 1024),
+            t.elapsed().as_secs_f64()
+        );
+        assert_eq!(roundtrip_failures, 0, "adaptive_mt corrupted the real backing block");
+        assert_eq!(byte_diffs, 0, "adaptive_mt output is not deterministic");
+    }
+
+    /// DETECTION-POWER CONTROL for `l4_mt_repeat_chr20`.
+    ///
+    /// The corruption this whole question is about was reproduced on SMALL,
+    /// highly repetitive blocks (finding_ultra_mtbsc_degenerate_corruption).
+    /// If MT round-trips cleanly there too, then a clean chr20 loop says nothing
+    /// about safety -- it only says the harness never sees failures. So this
+    /// REPORTS counts rather than asserting: the number that matters is whether
+    /// it is non-zero somewhere.
+    #[test]
+    #[ignore = "L4 codec bench; run with --exact --ignored --nocapture"]
+    fn l4_mt_degenerate_control() {
+        let reps: usize = std::env::var("QZ_L4_REPEATS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20);
+        // The failing input was "~20k byte-identical short reads -> ~320 KB
+        // block": MANY NEAR-EQUAL SUFFIXES, which is what starves libbsc's
+        // parallel suffix sort. Uniform bytes (all-zero) are NOT that shape --
+        // RLE preprocessing eats them before the sort -- so this reproduces the
+        // real shape instead.
+        let read = b"ACGTACGTTTGACCATGCAGTTACGATCGATTACGGCATCAGTTACCGATCAGTTACGATCGGATCAGTTACGGCATCAGTTACCGATCAGTTACGATCGGATCAGTTACGGCATCAGTTACCGATCAGTTACGATCGGATCAGTAC";
+        // One (size, kind) per process: this bug CRASHES the process (SIGSEGV),
+        // so an in-process sweep dies before reaching the larger sizes. The
+        // driver script runs this test once per combination.
+        let only_kib: Option<usize> = std::env::var("QZ_L4_CTL_KIB").ok().and_then(|v| v.parse().ok());
+        let only_kind: Option<String> = std::env::var("QZ_L4_CTL_KIND").ok();
+        for &size in &[320 * 1024usize, 640 * 1024, 1024 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024] {
+            if let Some(k) = only_kib && size / 1024 != k { continue; }
+            let mut identical = Vec::with_capacity(size + 256);
+            while identical.len() < size {
+                identical.extend_from_slice(read);
+                identical.push(b'\n');
+            }
+            identical.truncate(size);
+            // Same reads but with one base varied per record: the "tiny but
+            // VARIED = fine" arm, to show the control discriminates.
+            let mut varied = Vec::with_capacity(size + 256);
+            let mut i = 0usize;
+            while varied.len() < size {
+                let mut r = read.to_vec();
+                let n = r.len();
+                r[i % n] = b"ACGT"[i % 4];
+                varied.extend_from_slice(&r);
+                varied.push(b'\n');
+                i += 1;
+            }
+            varied.truncate(size);
+            for (kind, block) in [("identical", identical), ("varied", varied)] {
+                if let Some(ref k) = only_kind && k != kind { continue; }
+                let mut fails = 0usize;
+                for _ in 0..reps {
+                    match bsc::compress_adaptive_mt_no_lzp(&block) {
+                        Ok(out) => match bsc::decompress(&out) {
+                            Ok(back) if back == block => {}
+                            _ => fails += 1,
+                        },
+                        Err(_) => fails += 1,
+                    }
+                }
+                println!(
+                    "L4MTCTL kind={kind:<10} size={:>5} KiB reps={reps} failures={fails}",
+                    size / 1024
+                );
+            }
+        }
+    }
+
+}

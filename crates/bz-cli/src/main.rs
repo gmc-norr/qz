@@ -1,7 +1,5 @@
 use anyhow::Result;
-use clap::{Parser, Subcommand};
-#[cfg(feature = "cuda")]
-use clap::ValueEnum;
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use tracing::info;
 
@@ -49,34 +47,61 @@ enum Commands {
     NumaCompressWorker(numa::NumaCompressWorkerArgs),
 }
 
-/// GPU acceleration mode (cuda builds only — the flag is absent from CPU builds).
-#[cfg(feature = "cuda")]
+/// GPU acceleration mode. Present in EVERY build: the default binary links no CUDA but
+/// still reaches the GPU inverse BWT at runtime through the optional `libqz_gpu.so`
+/// plugin, so bz's GPU-off default and its override must exist here too.
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 enum GpuMode {
     /// Use the GPU BWT, falling back to the CPU per-block on failure.
     Auto,
     /// Force the CPU BWT (bz default — GPU regresses bz).
     Off,
-    /// Error at startup if no usable CUDA device is present.
+    /// Error at startup if no usable GPU backend is present.
     Require,
+}
+
+/// Which BWT direction the invoking subcommand runs. `Encode` and `Decode` differ only
+/// in the portable build, whose plugin is decode-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuStage {
+    Encode,
+    Decode,
 }
 
 /// Apply `--gpu` by setting `QZ_GPU` for this process (inherited by any NUMA worker
 /// processes), and enforcing `require`. MUST run while still single-threaded — before
 /// `build_global()` and before the NUMA driver forks — so the `set_var` is sound.
-#[cfg(feature = "cuda")]
-fn apply_gpu_mode(mode: GpuMode) -> Result<()> {
+///
+/// `None` means the flag was omitted, which is NOT the same as `--gpu off`: bz still
+/// defaults the GPU off (it is a measured compress regression here), but an explicitly
+/// exported `QZ_GPU` survives. Collapsing the two would silently discard the environment
+/// override — the only way to opt bz in from a wrapper script or a parent process.
+fn apply_gpu_mode(mode: Option<GpuMode>, stage: GpuStage) -> Result<()> {
     match mode {
+        None => {
+            if std::env::var_os("QZ_GPU").is_none() {
+                // SAFETY: single-threaded here — before build_global() and NUMA forks.
+                unsafe { std::env::set_var("QZ_GPU", "off") };
+            }
+        }
         // Respect an inherited/explicit QZ_GPU (process default: GPU on).
-        GpuMode::Auto => {}
-        GpuMode::Off => unsafe { std::env::set_var("QZ_GPU", "off") },
-        GpuMode::Require => {
-            unsafe { std::env::set_var("QZ_GPU", "on") };
-            if !bz_lib::cuda_device_available() {
+        Some(GpuMode::Auto) => {}
+        // SAFETY: as above.
+        Some(GpuMode::Off) => unsafe { std::env::set_var("QZ_GPU", "off") },
+        Some(GpuMode::Require) => {
+            if stage == GpuStage::Encode && !bz_lib::gpu_accelerates_encode() {
                 anyhow::bail!(
-                    "--gpu require: no usable CUDA device detected (cudaMemGetInfo failed). \
-                     Omit --gpu require to allow the CPU-BWT fallback."
+                    "--gpu require: this build never uses the GPU for compression — its runtime \
+                     plugin accelerates only the inverse BWT (decompress/verify), so the \
+                     guarantee cannot be met no matter what hardware is present. Rebuild with \
+                     `--features cuda` for GPU compression, or drop `--gpu require`."
                 );
+            }
+            // SAFETY: as above.
+            unsafe { std::env::set_var("QZ_GPU", "on") };
+            // Must follow the set_var: the backend check caches the runtime gate.
+            if !bz_lib::gpu_backend_usable() {
+                anyhow::bail!(bz_lib::gpu_require_error());
             }
         }
     }
@@ -121,12 +146,11 @@ struct CompressArgs {
     #[arg(long, default_value = "auto", value_name = "MODE",
           value_parser = numa_core::parse_numa_mode)]
     numa: numa_core::NumaMode,
-    /// GPU acceleration (cuda builds only): auto | off (bz default) | require. GPU regresses
+    /// GPU acceleration: auto | off (bz default) | require. GPU regresses
     /// bz (many small BSC blocks serialize through one GPU), so bz defaults to off; auto or
     /// require opts back in. Output is byte-identical.
-    #[cfg(feature = "cuda")]
-    #[arg(long, value_enum, default_value_t = GpuMode::Off)]
-    gpu: GpuMode,
+    #[arg(long, value_enum)]
+    gpu: Option<GpuMode>,
     /// Overwrite the output file if it already exists
     #[arg(short = 'f', long)]
     force: bool,
@@ -151,11 +175,10 @@ struct DecompressArgs {
     #[arg(long, default_value = "auto", value_name = "MODE",
           value_parser = numa_core::parse_numa_mode)]
     numa: numa_core::NumaMode,
-    /// GPU acceleration (cuda builds only): auto | off (bz default) | require. Selects the
+    /// GPU acceleration: auto | off (bz default) | require. Selects the
     /// BWT backend used during decode; output is byte-identical.
-    #[cfg(feature = "cuda")]
-    #[arg(long, value_enum, default_value_t = GpuMode::Off)]
-    gpu: GpuMode,
+    #[arg(long, value_enum)]
+    gpu: Option<GpuMode>,
     /// Overwrite the output file if it already exists
     #[arg(short = 'f', long)]
     force: bool,
@@ -175,11 +198,10 @@ struct ExtractArgs {
     /// Number of threads (0 = auto-detect)
     #[arg(short = 't', long, default_value = "0")]
     threads: usize,
-    /// GPU acceleration (cuda builds only): auto | off (bz default) | require. Output is
+    /// GPU acceleration: auto | off (bz default) | require. Output is
     /// byte-identical.
-    #[cfg(feature = "cuda")]
-    #[arg(long, value_enum, default_value_t = GpuMode::Off)]
-    gpu: GpuMode,
+    #[arg(long, value_enum)]
+    gpu: Option<GpuMode>,
     /// Overwrite output files if they already exist
     #[arg(short = 'f', long)]
     force: bool,
@@ -190,9 +212,20 @@ struct VerifyArgs {
     /// Input BZ archive
     #[arg(short, long, value_name = "FILE", required = true)]
     input: PathBuf,
+    /// Fast mode: recompute each chunk's compressed-payload CRC32 only, without BSC
+    /// decompression or record reconstruction. Catches on-disk bit-rot in O(I/O)
+    /// instead of O(BWT). It does NOT prove the archive decodes — the default deep
+    /// verify does, by decoding every chunk exactly as `bz decompress` would.
+    #[arg(long)]
+    fast: bool,
     /// Number of threads (0 = auto-detect)
     #[arg(short = 't', long, default_value = "0")]
     threads: usize,
+    /// GPU acceleration: auto | off (bz default) | require. Verify runs the BSC decode,
+    /// so this is the one bz operation where the GPU inverse BWT could pay off; bz still
+    /// defaults off for consistency with its other subcommands.
+    #[arg(long, value_enum)]
+    gpu: Option<GpuMode>,
 }
 
 /// Refuse to clobber an existing output file unless `force` is set.
@@ -292,18 +325,22 @@ fn run(cli: Cli) -> Result<()> {
     };
     // Apply --gpu (sets QZ_GPU, inherited by NUMA workers) while still single-threaded,
     // BEFORE build_global() spawns the rayon pool.
-    #[cfg(feature = "cuda")]
     {
-        // bz defaults GPU off everywhere. The NUMA worker subcommands already returned
-        // above (they inherit QZ_GPU); the `_` arm here is `verify`, which has no --gpu flag
-        // and so stays off like the rest of bz.
-        let gpu = match &cli.command {
-            Commands::Compress(a) => a.gpu,
-            Commands::Decompress(a) => a.gpu,
-            Commands::Extract(a) => a.gpu,
-            _ => GpuMode::Off,
+        // bz defaults GPU off everywhere — and since the portable build can now reach a
+        // GPU at runtime via qz-lib's optional plugin, this must NOT be cfg-gated to cuda
+        // builds: otherwise dropping libqz_gpu.so next to the binary would silently opt bz
+        // into a measured 2.3x compress regression.
+        // `extract` reads a BAM and WRITES qz archives — an encode-side operation, like
+        // compress; decompress/verify run the inverse BWT.
+        let (gpu, stage) = match &cli.command {
+            Commands::Compress(a) => (a.gpu, GpuStage::Encode),
+            Commands::Extract(a) => (a.gpu, GpuStage::Encode),
+            Commands::Decompress(a) => (a.gpu, GpuStage::Decode),
+            Commands::Verify(a) => (a.gpu, GpuStage::Decode),
+            // The NUMA worker subcommands returned earlier and inherit QZ_GPU.
+            _ => (None, GpuStage::Decode),
         };
-        apply_gpu_mode(gpu)?;
+        apply_gpu_mode(gpu, stage)?;
     }
     if threads > 0 {
         rayon::ThreadPoolBuilder::new()
@@ -411,6 +448,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Verify(args) => {
             let config = bz_lib::VerifyConfig {
                 input: args.input.clone(),
+                fast: args.fast,
             };
             match bz_lib::verify(&config) {
                 Ok(result) => {
@@ -476,5 +514,29 @@ fn main() {
             eprintln!("Tip: re-run with --debug for verbose logging and system diagnostics.");
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// mimalloc must be built with its `no_thp` feature (see this crate's Cargo.toml),
+    /// so that it does not mark its arenas `MADV_HUGEPAGE`. Mirrors the test of the
+    /// same name in qz-cli; see its note for why this is read back from the kernel.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn allocator_does_not_advise_huge_pages() {
+        // Enough heap that mimalloc has reserved an arena, whatever the harness did.
+        let heap = vec![1u8; 64 << 20];
+        std::hint::black_box(&heap);
+        let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+        let advised = smaps
+            .lines()
+            .filter(|line| line.starts_with("VmFlags:"))
+            .filter(|line| line.split_ascii_whitespace().any(|flag| flag == "hg"))
+            .count();
+        assert_eq!(
+            advised, 0,
+            "{advised} mapping(s) carry MADV_HUGEPAGE: is mimalloc still built with `no_thp`?"
+        );
     }
 }

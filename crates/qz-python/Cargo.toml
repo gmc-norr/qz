@@ -15,7 +15,8 @@ qz-lib.workspace = true
 pyo3.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-mimalloc = "0.1.50"
+# `no_thp`: see the note on this dependency in crates/qz-cli/Cargo.toml.
+mimalloc = { version = "0.1.50", features = ["no_thp"] }
 
 [lints]
 workspace = true

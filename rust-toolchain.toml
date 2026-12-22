@@ -1,0 +1,16 @@
+# Pinned so every developer machine and CI runner builds with the SAME compiler.
+#
+# The workspace needs nightly for edition 2024 + resolver 3. `nightly` alone is a
+# MOVING target: a codebase this reliant on measured performance cannot have its
+# baseline shift underneath an A/B because a machine happened to update. This exact
+# toolchain is what the current numbers were measured on.
+#
+# nightly-2026-02-09 ships rustc 1.95.0-nightly (6efa357bf 2026-02-08).
+#
+# To move the pin: bump the date, re-run `cargo clippy --workspace --all-targets` and
+# the full suite, and re-measure anything the perf backlog cites -- the pin is part of
+# the measurement setup, not just a build detail.
+[toolchain]
+channel = "nightly-2026-02-09"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -39,7 +39,8 @@ Both share one foundation: columnar stream decomposition, BSC/BWT block-sorting 
 ## Features
 
 - **Open source, permissively licensed.** qz and bz are released under Apache-2.0, with all source and algorithms in this repository and the bundled dependencies permissively licensed too. The license adds no academic-only, field-of-use, or commercial restrictions, so the tools can be run, modified, and redistributed anywhere, including commercial and clinical pipelines. (Several specialized sequencing-data compressors are proprietary or restrict commercial use; qz and bz do not.)
-- **Lossless and order-preserving by default.** Output round-trips byte-identically and reads keep their input order. Read reordering (`--cluster`) and lossy quality are opt-in.
+- **Variable read lengths.** qz frames records with a constant length when the first chunk's reads are all one length, which drops a per-record length field. That decision is written into the archive header from chunk 0, so a file that is uniform at the start and changes length later is refused mid-compress. The error says so; re-run with `--config '{"const_lengths": false}'` to frame every record explicitly, at a small size cost.
+- **Lossless and order-preserving by default.** Output round-trips byte-identically and reads keep their input order, including the input's line endings (LF or CRLF). Read reordering (`--cluster`) and lossy quality are opt-in. qz refuses input it cannot reproduce rather than silently rewriting it: a file that *mixes* LF and CRLF, a file that starts with a UTF-8 BOM, and a file with blank lines between records (including one that ends in two newlines) are all rejected with a message naming the byte and how to strip it. An archive records one line ending and has nowhere to put a BOM or a blank line, so accepting these would mean handing back fewer bytes than you gave — a change you did not ask for.
 - **Reference-based mode (`qz --reference`).** Given a reference genome, qz maps each read and stores its mapped position and per-read edits relative to the reference, giving a FASTQ ratio of ~22–24× versus ~8× without a reference, lossless and order-preserving. The reference is used at compress time only: it is not stored in the archive and is not needed to decompress.
 - **Bounded memory.** Compression and decompression stream block-by-block. Peak RAM is a function of `-t` and block size and is constant in read count, not proportional to input size.
 - **Thread-scalable, NUMA-aware.** Parallelism follows `-t`. On multi-socket machines, `--numa` shards work across sockets with node-local memory; on single-socket hardware it is a no-op.
@@ -161,10 +162,15 @@ Headers, DNA sequences, and quality scores are separated into independent stream
 ```bash
 qz compress -i reads.fastq -o reads.qz -q lossless     # default: exact quality
 qz compress -i reads.fastq -o reads.qz -q illumina-bin # lossy: Illumina 8-bin remap
-qz compress -i reads.fastq -o reads.qz -q discard      # drop quality entirely
-qz compress -i reads.fastq -o reads.qz --no-quality    # same as discard
+qz compress -i reads.fastq -o reads.qz --to-fasta      # drop quality -> decodes to FASTA
+qz compress -i reads.fastq -o reads.qz -q discard      # same thing, spelled as a quality mode
 qz compress -i ref.fasta   -o ref.qz   --fasta         # FASTA input (no quality)
 ```
+
+Dropping quality changes the OUTPUT FORMAT, which is why the flag is named for what you
+get. A FASTQ record whose quality line is empty is not valid FASTQ — the quality line must
+match the sequence length — so a quality-less archive decompresses to FASTA (`>id` plus the
+sequence). `--no-quality` still works as an alias for `--to-fasta`.
 
 ### Fast mode
 
@@ -489,7 +495,14 @@ One workload per mode, compressed **and** decoded at each NUMA mode, so the off�
 
 ### GPU (CUDA, opt-in): where it helps, where it doesn't
 
-GPU is compile-time (`--features cuda`): libbsc's BWT (forward for compress, inverse for decode) runs on the GPU via vendored `libcubwt`; everything else stays on CPU. On such a build the GPU is **runtime-controllable**: `--gpu auto|off|require` on `qz`/`bz` `compress`/`decompress` (`auto` = GPU BWT with per-block CPU fallback, `off` = force CPU, `require` = error at startup if no usable CUDA device), backed by the `QZ_GPU` env var (which propagates to `--numa` worker processes). **`qz` defaults to `auto`; `bz` defaults to `off`** (GPU regresses bz; see the takeaways below). The flag is absent from CPU-only builds. Measured **CPU build vs `--features cuda` build** on an **RTX 2080 Ti (11 GB)** (sm_75, CUDA 13.3). Output is **byte-identical** to the CPU build (GPU only changes the BWT backend), so ratios are unchanged. The default shipped build is CPU-only and portable. `c%`/`d%` = `/usr/bin/time -v` CPU% (7200% = 72 threads); `RT` = round-trip.
+There are two ways to get the GPU, and **the default binary is one of them**:
+
+- **Default build (portable, no CUDA linked).** It picks up an optional plugin at runtime: build `libqz_gpu.so` with `scripts/build-gpu-plugin.sh` and drop it next to the binary (or point `QZ_GPU_PLUGIN` at it). The binary runs identically everywhere with the plugin absent — it has no CUDA `ldd` dependency and needs no CUDA toolkit to build. This path is **decode-only** by design: it accelerates the *inverse* BWT (decompress/verify), and compression stays on the CPU. Measured **−13.9% wall and −19.3% host RAM** on a deep `qz verify` of a 1.34 GB archive.
+- **`--features cuda` build.** Statically links `libcubwt`, and uses the GPU for the forward BWT (compress) as well. Faster for `qz --ultra` compress, but the binary will not start on a host without CUDA.
+
+Either way the GPU is **runtime-controllable in every build**: `--gpu auto|off|require` on `compress`/`decompress`/`verify` for both `qz` and `bz` (`auto` = GPU BWT with per-block CPU fallback, `off` = force CPU, `require` = error at startup if no usable backend), backed by the `QZ_GPU` env var, which propagates to `--numa` worker processes. **`qz` defaults to `auto`; `bz` defaults to `off`** (GPU regresses bz; see the takeaways below).
+
+Output is **byte-identical** either way — the GPU only selects the BWT backend, never the archive bytes — so ratios are unchanged. The table below measures **CPU build vs `--features cuda` build** on an **RTX 2080 Ti (11 GB)** (sm_75, CUDA 13.3); `c%`/`d%` = `/usr/bin/time -v` CPU% (7200% = 72 threads); `RT` = round-trip.
 
 **Single-end matrix.** 5M (1.83 GB) + 30M (10.99 GB), `default` + `ultra-2`, four configs each:
 
@@ -536,7 +549,7 @@ GPU is compile-time (`--features cuda`): libbsc's BWT (forward for compress, inv
 | ref paired · GPU+NUMA | 23.96× | **39.3** | 4.4 | 2305% | 21.9 | 2.3 | 878% | OK |
 
 **Takeaways:**
-- **GPU's main benefit is `qz --ultra` compress** (big serial BWT blocks): 30M ultra-2 **195 → 114 s (1.71×)**, 5M ultra-2 35.6 → 21.5 (1.66×). At the **default 25 MB block with `-t 72` it's a wash** (30M 34.8 → 34.2): the CPU already parallelizes the many small BWTs across 72 cores while the single GPU serializes them. GPU also *lowers* compress RSS in ultra (BWT workspace moves to VRAM).
+- **GPU's main benefit is `qz --ultra` compress** (big serial BWT blocks): 30M ultra-2 **195 → 114 s (1.71×)**, 5M ultra-2 35.6 → 21.5 (1.66×). At the **default 25 MB block with `-t 72` it's a wash** (30M 34.8 → 34.2): the CPU already parallelizes the many small BWTs across 72 cores while the single GPU serializes them. GPU also *lowers* compress RSS in ultra (BWT workspace moves to VRAM). *These ultra rows predate multi-block ultra compress (2026-12-22): on the same machine the CPU build now compresses 30M ultra-2 in 74.5 s, and the cuda build compresses 10M ultra-2 in 16.2 s (39.7 s with one block at a time).*
 - **bz: GPU is a regression.** Compress 26.3 → **59.4 s (2.3× slower)** (CPU% 2035% → 715%): bz's many small BSC blocks parallelize on CPU but serialize on one GPU. NUMA is bz's lever (decode 1.31×).
 - **`--cluster`: GPU does nothing.** Its sequence stream is zstd-long and quality is fqz (neither BSC); only a tiny strand-bit stream is BSC. NUMA is flat too.
 - **reference: GPU does not help.** Compress is serialization-bound (the in-order coverage fold), so the GPU BWT speedup is masked; GPU+NUMA can even *regress* compress (GPU contention across NUMA workers). NUMA is the effective lever for reference mode (decode 1.7–1.8×).
@@ -551,7 +564,7 @@ GPU is compile-time (`--features cuda`): libbsc's BWT (forward for compress, inv
 
 **Quality (fqzcomp).** Quality scores are modeled by [fqzcomp](https://github.com/jkbonfield/fqzcomp), conditioning on read position, previous quality value, a stability flag, and local sequence context. This captures positional and sequential correlations in Illumina quality profiles that block-sorting alone cannot. fqzcomp is the quality backend across all modes (single-end, paired, and reference) in both qz and bz.
 
-**Archive format (v5).** A single chunk-major container serves every mode: single-end, paired, reference (single and paired), `--cluster`, and `--ultra` all share it, with an `archive_type` byte in the header selecting the layout. It has four parts: a **front header** (version, archive type, codec flags, sequence/quality metadata); **interleaved per-block frames**, each `[block_len][record_count][crc32][payload]`, so every block carries its own CRC32; a **directory footer** mapping every block to its stream role (headers / sequence / quality / …), mate, and chunk; and a fixed **20-byte trailing locator** (`footer_len | footer_crc32 | "QZFOOTR1"`) pointing straight at the footer so the decoder never scans. The locator at EOF is also why the encoder never seeks backward, so compression can stream to a pipe. On decode the footer is CRC-checked and structurally validated (locator magic, per-entry spans, no block overlaps, role/chunk pairing) before any payload is read.
+**Archive format (v5).** A single chunk-major container serves every mode: single-end, paired, reference (single and paired), `--cluster`, and `--ultra` all share it, with an `archive_type` byte in the header selecting the layout. It has four parts: a **front header** (version, archive type, codec flags, sequence/quality metadata); **interleaved per-block frames**, each `[block_len][record_count][crc32][payload]`, so every block carries its own CRC32; a **directory footer** mapping every block to its stream role (headers / sequence / quality / …), mate, and chunk; and a fixed **20-byte trailing locator** (`footer_len | footer_crc32 | "QZFOOTR4"`) pointing straight at the footer so the decoder never scans. The locator at EOF is also why the encoder never seeks backward, so compression can stream to a pipe. On decode the footer is CRC-checked and structurally validated (locator magic, per-entry spans, no block overlaps, role/chunk pairing) before any payload is read.
 
 **Streaming engine.** Compression runs a producer → worker-pool → ordered-writer pipeline: the producer frames records into raw per-role blocks, workers compress them, and a single writer reorders and emits them, streaming to an atomic temp file that is renamed on success (stdout output bypasses the temp and writes directly). Worker count follows `-t` under a memory budget. Decompression mirrors this with a bounded streaming cursor over the footer index. The result is peak RAM that is constant in read count.
 

@@ -62,6 +62,7 @@ fn read_quals(path: &str, out: &mut Vec<Vec<u8>>) -> Result<()> {
 }
 
 // Blob file: [magic 4]["FQS1"][num_blocks u32][total_reads u64]
+//            then per block: [reads u32][raw_bytes u64][blob_len u32][blob]
 //   then per block: [n_reads u32][blob_len u32][blob bytes]
 fn cmd_encode(out_path: &str, fastqs: &[String]) -> Result<()> {
     let mut quals: Vec<Vec<u8>> = Vec::new();
@@ -80,17 +81,18 @@ fn cmd_encode(out_path: &str, fastqs: &[String]) -> Result<()> {
     use rayon::prelude::*;
     let num_blocks = total.div_ceil(SUB_BLOCK);
     let t = Instant::now();
-    let blocks: Vec<(usize, Vec<u8>)> = (0..num_blocks)
+    let blocks: Vec<(usize, usize, Vec<u8>)> = (0..num_blocks)
         .into_par_iter()
         .map(|i| {
             let s = i * SUB_BLOCK;
             let e = (s + SUB_BLOCK).min(total);
             let refs: Vec<&[u8]> = quals[s..e].iter().map(|q| q.as_slice()).collect();
+            let raw = refs.iter().map(|q| q.len()).sum::<usize>();
             let blob = fqzcomp::compress(&refs, 0)?;
-            Ok::<_, anyhow::Error>((e - s, blob))
+            Ok::<_, anyhow::Error>((e - s, raw, blob))
         })
         .collect::<Result<Vec<_>>>()?;
-    let comp: usize = blocks.iter().map(|(_, b)| b.len()).sum();
+    let comp: usize = blocks.iter().map(|(_, _, b)| b.len()).sum();
     eprintln!(
         "encode: {num_blocks} input-order blocks, {comp} compressed bytes in {:.1}s ({:.4} bits/q)",
         t.elapsed().as_secs_f64(),
@@ -102,8 +104,9 @@ fn cmd_encode(out_path: &str, fastqs: &[String]) -> Result<()> {
     w.write_all(b"FQS1")?;
     w.write_all(&(num_blocks as u32).to_le_bytes())?;
     w.write_all(&(total as u64).to_le_bytes())?;
-    for (n, blob) in &blocks {
+    for (n, raw, blob) in &blocks {
         w.write_all(&(*n as u32).to_le_bytes())?;
+        w.write_all(&(*raw as u64).to_le_bytes())?;
         w.write_all(&(blob.len() as u32).to_le_bytes())?;
         w.write_all(blob)?;
     }
@@ -138,10 +141,12 @@ fn cmd_decode(qbin: &str, mode: &str, sink: &str) -> Result<()> {
             // Decode one block, write it, drop it. Bounded working set.
             for _ in 0..num_blocks {
                 let n = u32::from_le_bytes(read_exact_vec(&mut r, 4)?.try_into().unwrap()) as usize;
+                let raw =
+                    u64::from_le_bytes(read_exact_vec(&mut r, 8)?.try_into().unwrap()) as usize;
                 let blen =
                     u32::from_le_bytes(read_exact_vec(&mut r, 4)?.try_into().unwrap()) as usize;
                 let blob = read_exact_vec(&mut r, blen)?;
-                let (concat, _lengths) = fqzcomp::decompress(&blob, n)?;
+                let (concat, _lengths) = fqzcomp::decompress(&blob, n, raw)?;
                 sw.write_all(&concat)?;
                 // concat + blob dropped here.
             }
@@ -152,10 +157,12 @@ fn cmd_decode(qbin: &str, mode: &str, sink: &str) -> Result<()> {
             let mut all: Vec<Vec<u8>> = Vec::with_capacity(num_blocks);
             for _ in 0..num_blocks {
                 let n = u32::from_le_bytes(read_exact_vec(&mut r, 4)?.try_into().unwrap()) as usize;
+                let raw =
+                    u64::from_le_bytes(read_exact_vec(&mut r, 8)?.try_into().unwrap()) as usize;
                 let blen =
                     u32::from_le_bytes(read_exact_vec(&mut r, 4)?.try_into().unwrap()) as usize;
                 let blob = read_exact_vec(&mut r, blen)?;
-                let (concat, _lengths) = fqzcomp::decompress(&blob, n)?;
+                let (concat, _lengths) = fqzcomp::decompress(&blob, n, raw)?;
                 all.push(concat);
             }
             for concat in &all {

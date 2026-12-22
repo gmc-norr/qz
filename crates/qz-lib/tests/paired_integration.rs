@@ -79,8 +79,11 @@ fn paired_compress_writes_archive() {
     assert_eq!(b[2], 5, "paired archive must be v5 (chunk-major)");
     assert_eq!(b[3], 1, "v5 archive_type must be 1 (paired)");
     // The 20-byte trailing locator ends every v5 archive.
-    assert_eq!(&b[b.len() - 8..], b"QZFOOTR1", "missing v5 footer magic");
-    assert!(qz_lib::compression::is_paired_archive(&out).unwrap());
+    assert_eq!(&b[b.len() - 8..], &qz_lib::compression::v5_layout::FOOTER_MAGIC, "missing v5 footer magic");
+    assert_eq!(
+        qz_lib::compression::ArchiveKind::of(&out).unwrap(),
+        Some(qz_lib::compression::ArchiveKind::Paired)
+    );
 }
 
 fn read_fastq(p: &std::path::Path) -> String {
@@ -278,14 +281,14 @@ fn build_valid_paired(d: &std::path::Path, records: usize, chunk_records: usize)
 // v5 chunk-major footer helpers (paired archives are now v5).
 //
 // Layout: [front header][interleaved blocks][footer body][20-byte locator @ EOF].
-// Locator: footer_len u64(8) | footer_crc32 u32(4) | "QZFOOTR1" 8B.
+// Locator: footer_len u64(8) | footer_crc32 u32(4) | `v5_layout::FOOTER_MAGIC` 8B.
 // Footer body: num_reads u64(8) | num_chunks u32(4) | n_entries u32(4),
 //   then per entry ENTRY_BYTES = chunk_index u32(4) role u8(1) mate u8(1)
 //   codec u8(1) offset u64(8) length u64(8) record_count u64(8) = 31.
 // ---------------------------------------------------------------------------
-const V5_LOCATOR_LEN: usize = 20;
-const V5_FOOTER_PREFIX: usize = 8 + 4 + 4; // num_reads + num_chunks + n_entries
-const V5_ENTRY_BYTES: usize = 4 + 1 + 1 + 1 + 8 + 8 + 8; // 31
+use qz_lib::compression::v5_layout::LOCATOR_LEN as V5_LOCATOR_LEN;
+use qz_lib::compression::v5_layout::FOOTER_PREFIX as V5_FOOTER_PREFIX;
+use qz_lib::compression::v5_layout::ENTRY_BYTES as V5_ENTRY_BYTES;
 
 /// flate2 CRC32 of the footer body (same primitive the encoder uses).
 fn v5_footer_crc(footer: &[u8]) -> u32 {
@@ -297,7 +300,7 @@ fn v5_footer_crc(footer: &[u8]) -> u32 {
 /// `(footer_start, footer_len)` from the trailing locator.
 fn v5_footer_span(bytes: &[u8]) -> (usize, usize) {
     let loc = bytes.len() - V5_LOCATOR_LEN;
-    assert_eq!(&bytes[loc + 12..], b"QZFOOTR1", "not a v5 archive");
+    assert_eq!(&bytes[loc + 12..], &qz_lib::compression::v5_layout::FOOTER_MAGIC, "not a v5 archive");
     let footer_len = u64::from_le_bytes(bytes[loc..loc + 8].try_into().unwrap()) as usize;
     (loc - footer_len, footer_len)
 }
@@ -591,6 +594,53 @@ fn paired_v5_hostile_record_count_rejected() {
     assert_decode_errors_no_output(&bad, d.path(), "hostile_rc");
 }
 
+/// A footer entry whose `role` byte is forged to a role paired never writes must
+/// be REJECTED by `verify --fast`, never walked into a `VerifyResult`.
+///
+/// Slice D briefly kept verify's own "unexpected paired v5 stream role" match as a
+/// post-walk pass, then deleted it: `parse_paired_v5_prelude` runs
+/// `validate_paired_directory` unconditionally before the walk, so every entry the
+/// walk sees already has a legal role and that second `bail!` could not fire (a
+/// sabotage that removed it left the whole suite green -- the finding that killed it).
+///
+/// This test therefore pins the guard that actually fires:
+/// `validate_paired_directory` rejecting the illegal (mate, role, codec) triple.
+/// Asserting the specific message (not merely "an error") is what makes the test
+/// discriminate: neutering the prelude check changes the wording and reddens it.
+#[test]
+fn paired_verify_rejects_a_forged_stream_role() {
+    let d = tempfile::tempdir().unwrap();
+    let out = build_valid_paired(d.path(), 8, 4);
+    let good = std::fs::read(&out).unwrap();
+    let (fs, _) = v5_footer_span(&good);
+    let n = u32::from_le_bytes(good[fs + 12..fs + 16].try_into().unwrap()) as usize;
+
+    // Forge the first NON-global entry's role byte (entry + 4) to RcFlags (4):
+    // a real `StreamRole` that a paired archive never carries.
+    let mut b = good.clone();
+    let mut forged = false;
+    for i in 0..n {
+        let o = v5_ent_off(&b, i);
+        if u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) != u32::MAX {
+            b[o + 4] = 4; // StreamRole::RcFlags
+            forged = true;
+            break;
+        }
+    }
+    assert!(forged, "no non-global entry to forge");
+    v5_refresh_footer_crc(&mut b);
+
+    let bad = d.path().join("forged_role.qz");
+    std::fs::write(&bad, &b).unwrap();
+    let e = qz_lib::compression::verify(&verify_cfg(&bad, true))
+        .expect_err("a forged stream role must not verify");
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("illegal (mate") && msg.contains("role RcFlags"),
+        "must be the directory validator naming the illegal role, got: {msg}"
+    );
+}
+
 // (g) archive-probe edge cases on tiny hand-built files.
 #[test]
 fn hostile_probe_edge_cases() {
@@ -639,8 +689,11 @@ fn hostile_probe_edge_cases() {
             d.path().to_path_buf(),
         ))
         .unwrap();
-        // single-end is classified non-paired and round-trips.
-        assert!(!qz_lib::compression::is_paired_archive(&se_out).unwrap());
+        // single-end classifies as single-end (not paired) and round-trips.
+        assert_eq!(
+            qz_lib::compression::ArchiveKind::of(&se_out).unwrap(),
+            Some(qz_lib::compression::ArchiveKind::SingleEnd)
+        );
         let se_dec = d.path().join("se_out.fastq");
         decompress(&dcfg(&se_out, &se_dec, d.path(), true)).unwrap();
         assert_eq!(read_fastq(&se_dec), read_fastq(&se_in));
@@ -657,7 +710,10 @@ fn hostile_single_end_not_misclassified() {
     w(&se_in, "@r1 x\nACGTACGT\n+\nIIIIIIII\n");
     let se_out = d.path().join("se.qz");
     compress(&cfg(vec![se_in], se_out.clone(), d.path().to_path_buf())).unwrap();
-    assert!(!qz_lib::compression::is_paired_archive(&se_out).unwrap());
+    assert_eq!(
+        qz_lib::compression::ArchiveKind::of(&se_out).unwrap(),
+        Some(qz_lib::compression::ArchiveKind::SingleEnd)
+    );
     // deep verify of a single-end archive still works (no paired routing).
     let v = qz_lib::compression::verify(&verify_cfg(&se_out, false)).unwrap();
     assert_eq!(v.num_reads, 1);
@@ -977,4 +1033,60 @@ fn interleaved_rejects_stdin_input() {
         e.to_string().contains("seekable"),
         "piped-in archive must be rejected with a seekable-input hint; got: {e}"
     );
+}
+
+/// R1 ends WITH a terminator, R2 does not.
+///
+/// This is the case a single archive-wide flag cannot express, which is why the v5
+/// footer stores `final_terminator_len` per mate. It also pins that the two values do
+/// not get crossed: mate numbering is 0-based in the footer but 1-based in
+/// `ChunkDirEntry.mate`, so a slip silently swaps R1's and R2's terminators — and with
+/// both files otherwise identical in shape, only an ASYMMETRIC fixture can catch it.
+#[test]
+fn paired_mates_keep_their_own_final_terminator() {
+    let d = tempfile::tempdir().unwrap();
+    let r1 = d.path().join("R1.fastq");
+    let r2 = d.path().join("R2.fastq");
+    let mut s1 = String::new();
+    let mut s2 = String::new();
+    for i in 0..50 {
+        s1.push_str(&format!("@m:{i} 1:N:0:A\nACGTN\n+\nIIIII\n"));
+        s2.push_str(&format!("@m:{i} 2:N:0:A\nNTTTT\n+\n#IIII"));
+        if i < 49 {
+            s2.push('\n');
+        }
+    }
+    assert!(s1.ends_with('\n') && !s2.ends_with('\n'), "fixture must be asymmetric");
+    w(&r1, &s1);
+    w(&r2, &s2);
+    let out = d.path().join("p.qz");
+    let mut c = cfg(vec![r1, r2], out.clone(), d.path().to_path_buf());
+    c.advanced.chunk_records = 16; // force several chunks
+    qz_lib::compression::compress(&c).unwrap();
+
+    let bytes = std::fs::read(&out).unwrap();
+    let (fs_off, _) = v5_footer_span(&bytes);
+    assert_eq!(
+        [bytes[fs_off + 16], bytes[fs_off + 17]],
+        [1u8, 0u8],
+        "footer must record R1 terminated and R2 not"
+    );
+
+    let pre = d.path().join("dec");
+    let dc = qz_lib::cli::DecompressConfig {
+        input: out,
+        output: vec![pre],
+        working_dir: d.path().to_path_buf(),
+        num_threads: 1,
+        gzipped: false,
+        gzip_level: 6,
+        force: true,
+    };
+    qz_lib::compression::decompress(&dc).unwrap();
+    let g1 = std::fs::read(d.path().join("dec_R1.fastq")).unwrap();
+    let g2 = std::fs::read(d.path().join("dec_R2.fastq")).unwrap();
+    assert_eq!(g1.len(), s1.len(), "R1 length changed");
+    assert_eq!(g2.len(), s2.len(), "R2 length changed");
+    assert_eq!(g1, s1.as_bytes(), "R1 bytes");
+    assert_eq!(g2, s2.as_bytes(), "R2 bytes");
 }

@@ -72,12 +72,106 @@ fn read_chunk_layout_cluster_is_non_shardable() {
     );
 }
 
+/// A PAIRED cluster archive (archive_type 5, added by the decode-mesh branch) is the
+/// same bespoke order-dropping decode path as type 3, so `read_chunk_layout` must
+/// report it non-shardable too. Without the `|| archive_type == 5` arm in
+/// `read_chunk_layout_impl`, this bails "unknown archive_type 5" instead — and the
+/// `shardable == false` it reports is what keeps the NUMA driver's raw-`u8` `-o`-count
+/// and output-count rules correct for type 5.
+#[test]
+fn read_chunk_layout_paired_cluster_is_non_shardable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (r1, r2) = (tmp.path().join("r1.fastq"), tmp.path().join("r2.fastq"));
+    write_synthetic_pair(&r1, &r2, 5_000);
+    let archive = tmp.path().join("cp.qz");
+    let cfg = CompressConfig {
+        input: vec![r1, r2],
+        output: archive.clone(),
+        working_dir: tmp.path().to_path_buf(),
+        threads: 1,
+        cluster: Some(qz_lib::cli::ClusterOptions::default()),
+        ..CompressConfig::default()
+    };
+    guarded_compress(&cfg).unwrap();
+
+    let layout = qz_lib::compression::read_chunk_layout(&archive).unwrap();
+    assert_eq!(layout.archive_type, 5, "paired cluster archive_type");
+    assert!(
+        !layout.shardable,
+        "paired cluster archives are not chunk-range shardable"
+    );
+}
+
+/// `decode_chunk_range` refuses BOTH cluster types, and says why. A hand-run
+/// `_numa-decode-worker` on a cluster archive used to be told "unknown archive_type 5"
+/// about a type qz itself had just written. The refusal is correct either way; this
+/// pins the message that explains it.
+#[test]
+fn decode_chunk_range_refuses_cluster_archives_by_name() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Single-end cluster (type 3).
+    let se = tmp.path().join("in.fastq");
+    write_synthetic_fastq(&se, 2_000);
+    let arc3 = tmp.path().join("c3.qz");
+    guarded_compress(&CompressConfig {
+        input: vec![se],
+        output: arc3.clone(),
+        working_dir: tmp.path().to_path_buf(),
+        threads: 1,
+        cluster: Some(qz_lib::cli::ClusterOptions::default()),
+        ..CompressConfig::default()
+    })
+    .unwrap();
+
+    // Paired cluster (type 5).
+    let (r1, r2) = (tmp.path().join("cr1.fastq"), tmp.path().join("cr2.fastq"));
+    write_synthetic_pair(&r1, &r2, 2_000);
+    let arc5 = tmp.path().join("c5.qz");
+    guarded_compress(&CompressConfig {
+        input: vec![r1, r2],
+        output: arc5.clone(),
+        working_dir: tmp.path().to_path_buf(),
+        threads: 1,
+        cluster: Some(qz_lib::cli::ClusterOptions::default()),
+        ..CompressConfig::default()
+    })
+    .unwrap();
+
+    let parts = [tmp.path().join("p0"), tmp.path().join("p1")];
+    for (arc, ty) in [(&arc3, 3u8), (&arc5, 5u8)] {
+        let err = qz_lib::compression::decode_chunk_range(arc, 0, 0, 1, false, 6, &parts, &[])
+            .expect_err("cluster archives are not chunk-range decodable");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("cluster archives are not chunk-range decodable"),
+            "type {ty}: refusal must name the reason, got: {msg}"
+        );
+        assert!(
+            !msg.contains("unknown archive_type"),
+            "type {ty}: must not leak the unknown-type message, got: {msg}"
+        );
+    }
+}
+
 // minimal synthetic FASTQ writer (40bp reads, constant qual)
 fn write_synthetic_fastq(path: &std::path::Path, n: usize) {
     use std::io::Write;
     let mut w = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
     for i in 0..n {
         writeln!(w, "@r{i}\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII").unwrap();
+    }
+}
+
+/// Minimal synthetic PAIRED FASTQ (40bp, constant qual). The two mates carry
+/// DIFFERENT sequences so a mate mix-up cannot pass unnoticed.
+fn write_synthetic_pair(r1: &std::path::Path, r2: &std::path::Path, n: usize) {
+    use std::io::Write;
+    let mut a = std::io::BufWriter::new(std::fs::File::create(r1).unwrap());
+    let mut b = std::io::BufWriter::new(std::fs::File::create(r2).unwrap());
+    for i in 0..n {
+        writeln!(a, "@p{i}/1\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII").unwrap();
+        writeln!(b, "@p{i}/2\nTGCATGCATGCATGCATGCATGCATGCATGCATGCATGCA\n+\nJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ").unwrap();
     }
 }
 
@@ -945,10 +1039,17 @@ fn read_chunk_layout_single_end_reference_multichunk() {
         "type-4 table total must equal decoded output size"
     );
 
-    // is_reference_archive stays type-2-only: type 4 is a SINGLE-output archive and
-    // must remain decodable through the qz-python single-output API, so it must NOT be
-    // classified as a (two-output) reference archive here.
-    assert!(!qz_lib::compression::is_reference_archive(&archive).unwrap());
+    // Type 4 is a SINGLE-output archive and must remain decodable through the
+    // qz-python single-output API, so it must classify as `SingleRef` with the
+    // `Single` output contract -- NOT as the two-output `PairedRef`.
+    assert_eq!(
+        qz_lib::compression::ArchiveKind::of(&archive).unwrap(),
+        Some(qz_lib::compression::ArchiveKind::SingleRef)
+    );
+    assert_eq!(
+        qz_lib::compression::ArchiveKind::SingleRef.output_contract(),
+        qz_lib::compression::OutputContract::Single
+    );
 }
 
 /// Decoding [0,1) then [1,3) of a single-end reference (type 4) archive and
@@ -991,4 +1092,141 @@ fn decode_chunk_range_single_end_reference_slice_equivalence() {
     let mut joined = std::fs::read(&p0).unwrap();
     joined.extend_from_slice(&std::fs::read(&p1).unwrap());
     assert_eq!(joined, std::fs::read(&full).unwrap(), "type-4 sharded != full");
+}
+
+/// Write `n` records with NO terminator after the last quality line.
+fn write_synthetic_fastq_unterminated(path: &std::path::Path, n: usize) {
+    use std::io::Write;
+    let mut w = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    for i in 0..n {
+        write!(w, "@r{i}\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII").unwrap();
+        if i + 1 < n {
+            writeln!(w).unwrap();
+        }
+    }
+}
+
+/// A sharded decode of an UNTERMINATED archive must not trim mid-file.
+///
+/// The archive's final record emits a short terminator, and only the shard holding the
+/// LAST chunk may do so. The predicate is easy to get wrong in a way no other test
+/// catches: `build_indices_from_footer_range` sets `plan.num_reads` to the RANGE's
+/// record count, so "am I emitting the last record I know about?" is true for EVERY
+/// shard. A shard that trims on that drops a terminator in the middle of the output,
+/// and — because the encode-side size table only shortened the last chunk — also
+/// writes fewer bytes than its pre-sized region.
+///
+/// Every other ranged test uses input ending in a newline, where the trim is a no-op,
+/// so none of them can see this.
+#[test]
+fn sharded_decode_of_an_unterminated_archive_trims_only_the_final_shard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fastq = tmp.path().join("in.fastq");
+    write_synthetic_fastq_unterminated(&fastq, 60_000);
+    let original = std::fs::read(&fastq).unwrap();
+    assert_ne!(original.last(), Some(&b'\n'), "fixture must be unterminated");
+
+    let archive = tmp.path().join("a.qz");
+    let mut cfg = CompressConfig {
+        input: vec![fastq.clone()],
+        output: archive.clone(),
+        working_dir: tmp.path().to_path_buf(),
+        threads: 1,
+        ..CompressConfig::default()
+    };
+    cfg.advanced.chunk_records = 25_000; // 3 chunks
+    guarded_compress(&cfg).unwrap();
+
+    let full = tmp.path().join("full.fastq");
+    qz_lib::compression::decompress(&DecompressConfig {
+        input: archive.clone(),
+        output: vec![full.clone()],
+        force: true,
+        ..decompress_defaults()
+    })
+    .unwrap();
+    assert_bytes_eq(&std::fs::read(&full).unwrap(), &original, "full decode");
+
+    let p0 = tmp.path().join("p0.fastq");
+    let p1 = tmp.path().join("p1.fastq");
+    qz_lib::compression::decode_chunk_range(&archive, 0, 1, 4, false, 6, std::slice::from_ref(&p0), &[])
+        .unwrap();
+    qz_lib::compression::decode_chunk_range(&archive, 1, 3, 4, false, 6, std::slice::from_ref(&p1), &[])
+        .unwrap();
+
+    let mut joined = std::fs::read(&p0).unwrap();
+    joined.extend_from_slice(&std::fs::read(&p1).unwrap());
+    assert_bytes_eq(&joined, &original, "sharded decode");
+}
+
+/// Compare two byte streams and report length + first difference, not the bytes.
+/// A raw `assert_eq!` on two 60 k-record FASTQs prints tens of megabytes of integers,
+/// which buries the one fact you need.
+fn assert_bytes_eq(got: &[u8], want: &[u8], what: &str) {
+    if got == want {
+        return;
+    }
+    let at = got.iter().zip(want).position(|(a, b)| a != b);
+    panic!(
+        "{what}: got {} bytes, want {} bytes; first difference at {:?} (got {:?}, want {:?})",
+        got.len(),
+        want.len(),
+        at,
+        at.map(|i| got.get(i).copied()),
+        at.map(|i| want.get(i).copied()),
+    );
+}
+
+/// NUMA direct-write of an UNTERMINATED archive: the size table must already account
+/// for the short final terminator.
+///
+/// This path pre-sizes the output file from `ChunkDecodedSizes` and then demands each
+/// shard write EXACTLY its region. So an encode that shortens the output without
+/// shortening the table does not produce a slightly-wrong file — it produces a hard
+/// `DirectWriteIntegrityError`, i.e. the one-byte bug becomes a failed decode.
+///
+/// The part-file sibling above cannot see this: it never consults the table.
+#[test]
+fn direct_write_of_an_unterminated_archive_matches_the_size_table() {
+    use qz_lib::compression::DirectWriteRegion;
+    let d = tempfile::tempdir().unwrap();
+    let fq = d.path().join("in.fastq");
+    let mut s = String::new();
+    for i in 0..6 {
+        s.push_str(&format!("@read{i}\nACGTACGT\n+\nIIIIIIII"));
+        if i + 1 < 6 {
+            s.push('\n');
+        }
+    }
+    std::fs::write(&fq, &s).unwrap();
+    assert!(!s.ends_with('\n'), "fixture must be unterminated");
+
+    let arc = d.path().join("out.qz");
+    compress_single_with_chunk_records(&fq, &arc, 2); // 3 chunks
+    let layout = qz_lib::compression::read_chunk_layout(&arc).unwrap();
+    let total: u64 = layout.per_chunk_decoded_bytes.iter().sum();
+    assert_eq!(
+        total,
+        s.len() as u64,
+        "the size table must already sum to the UNTERMINATED input length"
+    );
+
+    let out = d.path().join("direct.fastq");
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out)
+            .unwrap()
+            .set_len(total)
+            .unwrap();
+    }
+    let len_a: u64 = layout.per_chunk_decoded_bytes[..2].iter().sum();
+    let len_b: u64 = layout.per_chunk_decoded_bytes[2..3].iter().sum();
+    qz_lib::compression::decode_chunk_range(&arc, 0, 2, 2, false, 0, std::slice::from_ref(&out),
+        &[DirectWriteRegion { offset: 0, len: len_a }]).unwrap();
+    qz_lib::compression::decode_chunk_range(&arc, 2, 3, 2, false, 0, std::slice::from_ref(&out),
+        &[DirectWriteRegion { offset: len_a, len: len_b }]).unwrap();
+
+    assert_bytes_eq(&std::fs::read(&out).unwrap(), s.as_bytes(), "direct-write output");
 }

@@ -1,0 +1,18 @@
+[package]
+name = "roundtrip-oracle"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Shared test oracle: asserts a compress/decompress roundtrip at a declared fidelity"
+publish = false
+
+# Deliberately dependency-free. This crate is a `[dev-dependencies]` path dep of
+# qz-lib and bz-lib, and the workspace forbids new third-party crates reaching
+# either of them (even as dev-dependencies), so the oracle is std-only: the FASTQ
+# parsing it needs is a few dozen lines, and BAM-specific decoding stays in the
+# bz test file, which already dev-depends on `noodles`.
+[dependencies]
+
+[lints]
+workspace = true

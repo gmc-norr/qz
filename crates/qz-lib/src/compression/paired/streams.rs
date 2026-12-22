@@ -1,8 +1,6 @@
 use crate::compression::bsc;
 use anyhow::{Result, bail};
-use flate2::Crc;
 
-const PREFIX: usize = 12; // block_len(4)+record_count(4)+crc32(4)
 // Single definition of the attacker-facing per-block size cap, shared with the
 // single-end path (and reference, via the same const).
 pub(crate) use crate::compression::decompress_impl::BSC_MAX_BLOCK_LEN as MAX_BLOCK;
@@ -20,47 +18,42 @@ pub fn write_block_stream(out: &mut Vec<u8>, blocks: &[(u32, Vec<u8>)]) {
 
 /// Parse the v4 frame and return CRC-verified `(record_count, raw_payload)` per
 /// block. Does **no** codec decode — the caller knows the role's codec.
+///
+/// The 12-byte frame headers are parsed by `bsc::parse_block_frame_prefix`, the
+/// one place that layout is known. `num_blocks` is NOT part of a frame — it is
+/// this stream's own prefix — so it stays here.
 pub fn decode_block_payloads(data: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
     if data.len() < 4 {
         bail!("block stream truncated");
     }
     let nb = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
-    // `nb` is attacker-controlled (up to 4.29e9); each block needs >= PREFIX bytes
-    // on disk, so bound it by the remaining bytes BEFORE with_capacity to avoid a
-    // multi-GB over-allocation (abort) on hostile input.
-    if nb > (data.len() - 4) / PREFIX {
+    // `nb` is attacker-controlled (up to 4.29e9); each block needs >=
+    // BLOCK_FRAME_HEADER_LEN bytes on disk, so bound it by the remaining bytes
+    // BEFORE with_capacity to avoid a multi-GB over-allocation (abort) on hostile
+    // input.
+    if nb > (data.len() - 4) / bsc::BLOCK_FRAME_HEADER_LEN {
         bail!(
             "block stream claims {nb} blocks but only {} bytes remain",
             data.len() - 4
         );
     }
-    let mut o = 4usize;
+    let mut rest = &data[4..];
     let mut out = Vec::with_capacity(nb);
     for _ in 0..nb {
-        let hdr = data
-            .get(o..o + PREFIX)
-            .ok_or_else(|| anyhow::anyhow!("block header truncated"))?;
-        let blen = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
-        let rc = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-        let crc = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-        if blen > MAX_BLOCK {
-            bail!("block_len {blen} exceeds cap");
+        let (frame, tail) = bsc::parse_block_frame_prefix(rest)?;
+        // Per-block size cap, applied before the payload is copied out. The parser
+        // has already bounded `block_len` by the bytes actually present, so this is
+        // the ONLY remaining bound and it stays a decode-side policy, not framing.
+        if frame.block_len > MAX_BLOCK {
+            bail!("block_len {} exceeds cap", frame.block_len);
         }
-        o += PREFIX;
-        let block = data
-            .get(o..o + blen)
-            .ok_or_else(|| anyhow::anyhow!("block body truncated"))?;
-        o += blen;
-        // CRC domain: record_count || block — matches compute_block_frame_crc in bsc.rs (flate2::Crc)
-        let mut h = Crc::new();
-        h.update(&rc.to_le_bytes());
-        h.update(block);
-        if h.sum() != crc {
+        if bsc::compute_block_frame_crc(frame.record_count, frame.payload) != frame.crc {
             bail!("block CRC32 mismatch");
         }
-        out.push((rc, block.to_vec()));
+        out.push((frame.record_count, frame.payload.to_vec()));
+        rest = tail;
     }
-    if o != data.len() {
+    if !rest.is_empty() {
         bail!("trailing bytes after block stream");
     }
     Ok(out)
@@ -143,6 +136,43 @@ mod tests {
         let mut expect = raw_a.clone();
         expect.extend_from_slice(&raw_b);
         assert_eq!(decoded, expect);
+    }
+
+    /// A stream whose single frame is 12 bytes — `block_len == 0`, empty payload —
+    /// is VALID. Reference emits exactly this for a chunk with no edits, and those
+    /// frames reach decode through THIS function. Rejecting them rejects valid
+    /// archives; this is the unit-level guard, `reference_integration.rs`'s
+    /// `reference_archive_with_zero_edits_verifies_fast_and_deep` the end-to-end one.
+    #[test]
+    fn decode_block_payloads_accepts_an_empty_frame() {
+        let mut buf = Vec::new();
+        write_block_stream(&mut buf, &[(0u32, Vec::new())]);
+        assert_eq!(buf.len(), 16, "[num_blocks u32][12-byte header], no payload");
+        let payloads = decode_block_payloads(&buf).expect("an empty frame is valid framing");
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].0, 0);
+        assert!(payloads[0].1.is_empty());
+    }
+
+    /// A frame whose `block_len` runs past the end of the stream must Err, not
+    /// panic and not wrap. `block_len` is attacker-controlled up to `u32::MAX`.
+    #[test]
+    fn decode_block_payloads_rejects_block_len_past_the_end() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&1u32.to_le_bytes()); // num_blocks = 1
+        buf.extend_from_slice(&u32::MAX.to_le_bytes()); // block_len
+        buf.extend_from_slice(&1u32.to_le_bytes()); // record_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // crc
+        buf.extend_from_slice(b"short");
+        let err = decode_block_payloads(&buf).unwrap_err();
+        let msg = format!("{err:#}");
+        // Assert the SHARED parser's wording, not merely "an error happened": this
+        // is also the migration guard. Hand-rolling the header here again would
+        // produce "block body truncated" and redden this test.
+        assert!(
+            msg.contains("block frame: block_len field"),
+            "must come from bsc::parse_block_frame_prefix, got: {msg}"
+        );
     }
 
     #[test]

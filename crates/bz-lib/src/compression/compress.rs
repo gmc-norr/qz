@@ -1,9 +1,10 @@
 use crate::cli::{AdvancedOptions, CompressConfig};
 use crate::compression::archive::{
-    ArchiveHeader, CHUNK_FLAG_FQZ_QUALITY, ChunkHeader, FLAG_CONSENSUS_DELTA, FLAG_QUALITY_LOSSY,
+    ArchiveHeader, ChunkHeader, CHUNK_FLAG_FQZ_QUALITY, FLAG_CONSENSUS_DELTA, FLAG_QUALITY_LOSSY,
 };
 use crate::compression::streams::{self, BamStreams, ChunkQualityData, NUM_STREAMS};
 use crate::io::bam::{RawBamReader, RawBamRecord, SortOrder};
+use crate::limits::MAX_RAW_STREAM_BYTES;
 use anyhow::Result;
 use flate2::Crc;
 use qz_lib::compression::bsc;
@@ -13,7 +14,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Working memory one in-flight chunk holds during compression, per record:
 /// raw columnar streams + compressed outputs + BSC/libsais workspace. Measured
@@ -133,6 +134,25 @@ fn auto_select_level() -> u8 {
     }
 }
 
+/// The `--config` keys a level preset is about to overwrite with a DIFFERENT value.
+///
+/// Returns `(key, configured, preset)` per clobbered key so `apply_level` can warn.
+/// Comparing against the defaults is the only signal available — `AdvancedOptions` is
+/// `#[serde(default)]`, so an omitted key and an explicitly-written default value are
+/// indistinguishable. That heuristic only works while no default equals a preset value;
+/// `defaults_are_not_preset_values` pins it.
+fn overridden_by_level(opts: &AdvancedOptions, l: &BzLevel) -> Vec<(&'static str, usize, usize)> {
+    let d = AdvancedOptions::default();
+    let mut out = Vec::new();
+    if opts.chunk_size != d.chunk_size && opts.chunk_size != l.chunk_size {
+        out.push(("chunk_size", opts.chunk_size, l.chunk_size));
+    }
+    if opts.compress_window != d.compress_window && opts.compress_window != l.window {
+        out.push(("compress_window", opts.compress_window, l.window));
+    }
+    out
+}
+
 /// Resolve `opts.level` into concrete `chunk_size` + `compress_window`. `level 0`
 /// auto-selects by RAM; levels 1–3 use the preset (overriding any explicit
 /// chunk_size/window). An out-of-range level is treated as auto.
@@ -143,6 +163,20 @@ fn apply_level(mut opts: AdvancedOptions) -> AdvancedOptions {
         opts.level
     };
     if let Some(l) = BZ_LEVELS.iter().find(|l| l.level == lvl) {
+        // The preset wins, but say so. A `--config` that sets chunk_size or
+        // compress_window is otherwise dropped in silence, which is the same failure
+        // mode `deny_unknown_fields` exists to prevent: the run looks like it honoured
+        // the config and quietly uses something else. Comparing against the defaults is
+        // the only signal available — `AdvancedOptions` is `#[serde(default)]`, so an
+        // omitted key and an explicitly-written default value are indistinguishable.
+        // Neither default is a preset value (2_500_000 / 0 vs the presets' 500K-5M / 6,3),
+        // so a differing value really was typed by the user.
+        for (key, from, to) in overridden_by_level(&opts, l) {
+            warn!(
+                "--config {key}={from} is overridden by compression level {lvl} ({key}={to}). \
+                 Levels pin chunk_size and compress_window; no level defers to the config."
+            );
+        }
         opts.chunk_size = l.chunk_size;
         opts.compress_window = l.window;
         opts.level = lvl; // record the resolved level
@@ -224,7 +258,7 @@ fn compress_one_chunk(
     let n = records.len();
     info!("Chunk {}: {} records (compressing)", chunk_idx, n);
 
-    let mut result = streams::records_to_streams(&records, opts.quality_reduction.as_ref());
+    let mut result = streams::records_to_streams(&records, opts.quality_reduction.as_ref())?;
 
     // Fidelity hash. Decompress/verify recompute it over the reconstructed records
     // to prove the chunk round-trips. In lossless mode it's a plain CRC over the
@@ -247,8 +281,7 @@ fn compress_one_chunk(
                 // wrapping_sub to match decode's ascii_qual_to_bam exactly, so
                 // the content CRC can never diverge from what decode reconstructs
                 // (every reduced ascii byte is ≥ 33 today, but keep them in lockstep).
-                let reduced_raw: Vec<u8> =
-                    qual_ascii.iter().map(|&a| a.wrapping_sub(33)).collect();
+                let reduced_raw: Vec<u8> = qual_ascii.iter().map(|&a| a.wrapping_sub(33)).collect();
                 content_crc.update(&reduced_raw);
                 content_crc.update(&data[qend..]);
             }
@@ -267,7 +300,12 @@ fn compress_one_chunk(
     // (masked there). Normal chunks skip this entirely.
     let chunk_uses_fqz_quality = use_fqz_quality && !result.quality_data.has_unavailable_quality;
     if !(chunk_uses_fqz_quality && n > 0) {
-        streams::populate_qual_stream(&mut result.streams, &records);
+        // `lossy` means the content CRC above was taken over the REDUCED quality,
+        // so this stream has to carry the reduced bytes or the archive fails its
+        // own decode. Reduction is skipped for 0xFF chunks, where `lossy` is false
+        // and the records' originals are correct.
+        let reduced = lossy.then_some(result.quality_data.qualities_ascii.as_slice());
+        streams::populate_qual_stream(&mut result.streams, &records, reduced);
     }
 
     drop(records);
@@ -368,13 +406,10 @@ pub fn compress(config: &CompressConfig) -> Result<()> {
     }
 
     // Compress SAM header + ref dict together
-    let mut header_payload = Vec::new();
-    let header_raw_len = u32::try_from(reader.header_raw.len())
-        .map_err(|_| anyhow::anyhow!("SAM header too large ({} bytes)", reader.header_raw.len()))?;
-    header_payload.extend_from_slice(&header_raw_len.to_le_bytes());
-    header_payload.extend_from_slice(&reader.header_raw);
-    header_payload.extend_from_slice(&reader.ref_dict_bytes);
-    let sam_header_compressed = bsc::compress_parallel(&header_payload)?;
+    let sam_header_compressed = crate::compression::archive::compress_sam_header(
+        &reader.header_raw,
+        &reader.ref_dict_bytes,
+    )?;
 
     // Write to a randomized sibling temp file created with O_EXCL, then rename
     // atomically on success. The random name avoids collisions between concurrent
@@ -524,7 +559,11 @@ fn write_chunk_result<W: Write>(result: ChunkResult, writer: &mut W) -> Result<u
     for (i, name) in STREAM_NAMES.iter().enumerate() {
         let raw = raw_sizes[i];
         let comp = compressed[i].len();
-        let ratio = if comp > 0 { raw as f64 / comp as f64 } else { 0.0 };
+        let ratio = if comp > 0 {
+            raw as f64 / comp as f64
+        } else {
+            0.0
+        };
         info!(
             "  {:>12}: {:>10} raw -> {:>10} compressed ({:.2}x)",
             name, raw, comp, ratio
@@ -532,12 +571,27 @@ fn write_chunk_result<W: Write>(result: ChunkResult, writer: &mut W) -> Result<u
     }
 
     let mut stream_sizes = [0u32; NUM_STREAMS];
+    let mut raw_stream_sizes = [0u64; NUM_STREAMS];
     let mut crc = Crc::new();
     for (i, cs) in compressed.iter().enumerate() {
         if cs.len() > u32::MAX as usize {
             anyhow::bail!("Compressed stream {} exceeds 4GB ({} bytes)", i, cs.len());
         }
+        // The ENCODE TWIN of the decode bound. Without it the encoder could write a
+        // stream the decoder is required to refuse, producing an archive that compresses
+        // with exit 0 and cannot be read back. Refusing here -- loudly, before any
+        // archive is published -- is the whole point.
+        if raw_sizes[i] as u64 > MAX_RAW_STREAM_BYTES {
+            anyhow::bail!(
+                "Stream {} is {} raw bytes, over the {} limit a decoder will accept; \
+                 lower chunk_records so a chunk's streams stay within it",
+                i,
+                raw_sizes[i],
+                MAX_RAW_STREAM_BYTES
+            );
+        }
         stream_sizes[i] = cs.len() as u32;
+        raw_stream_sizes[i] = raw_sizes[i] as u64;
         crc.update(cs);
     }
     let chunk_header = ChunkHeader {
@@ -546,6 +600,7 @@ fn write_chunk_result<W: Write>(result: ChunkResult, writer: &mut W) -> Result<u
         crc32: crc.sum(),
         content_crc32,
         stream_sizes,
+        raw_stream_sizes,
     };
     chunk_header.write_to(writer)?;
     for cs in &compressed {
@@ -588,7 +643,12 @@ fn run_compress_pipeline<R: Read, W: Write>(
             if records.is_empty() {
                 break;
             }
-            pending.push_back(spawn_chunk_thread(records, opts, use_fqz_quality, dispatch_idx));
+            pending.push_back(spawn_chunk_thread(
+                records,
+                opts,
+                use_fqz_quality,
+                dispatch_idx,
+            ));
             dispatch_idx += 1;
         }
         // Steady state: write the front completed chunk, then refill one if the
@@ -766,14 +826,10 @@ pub fn compress_chunk_range(
 
     // Part 0 carries the global archive header with the whole-archive totals.
     if chunk_start == 0 {
-        let mut header_payload = Vec::new();
-        let header_raw_len = u32::try_from(reader.header_raw.len()).map_err(|_| {
-            anyhow::anyhow!("SAM header too large ({} bytes)", reader.header_raw.len())
-        })?;
-        header_payload.extend_from_slice(&header_raw_len.to_le_bytes());
-        header_payload.extend_from_slice(&reader.header_raw);
-        header_payload.extend_from_slice(&reader.ref_dict_bytes);
-        let sam_header_compressed = bsc::compress_parallel(&header_payload)?;
+        let sam_header_compressed = crate::compression::archive::compress_sam_header(
+            &reader.header_raw,
+            &reader.ref_dict_bytes,
+        )?;
 
         let mut flags = FLAG_CONSENSUS_DELTA;
         if opts.quality_reduction.is_some() {
@@ -820,6 +876,28 @@ pub fn compress_chunk_range(
     Ok(records_written)
 }
 
+/// Width-check a block length against the multiblock frame's `u32` length field.
+///
+/// The frame is `[num_blocks][block_len:u32, record_count, crc32, blob]…`, so a
+/// block of 4 GiB or more cannot be described. A plain `as u32` would silently
+/// TRUNCATE the length: compress would report success and write an archive whose
+/// block walk desynchronises, failing its own decode. Refuse up front instead,
+/// and name the knob to turn down.
+///
+/// Reachable because `AdvancedOptions::validate` only checks `fqz_block_size > 0`
+/// — the 100K–2M range in its doc comment is not enforced — so a config can put
+/// arbitrarily many records in one block.
+fn fqz_block_len_u32(len: usize) -> Result<u32> {
+    u32::try_from(len).map_err(|_| {
+        anyhow::anyhow!(
+            "fqz quality block is {len} bytes, over the {} byte limit of the \
+             multiblock frame's length field; lower fqz_block_size (or chunk_size) \
+             so each block stays under 4 GiB",
+            u32::MAX
+        )
+    })
+}
+
 /// Compress quality scores with htscodecs fqzcomp, parallel per block (v12).
 ///
 /// Two transforms vs the old fqz v2 path: (1) feed **raw Phred** (the
@@ -863,8 +941,25 @@ fn compress_quality_fqz_parallel(
                     raw
                 })
                 .collect();
-            let refs: Vec<&[u8]> = reoriented.iter().map(|v| v.as_slice()).collect();
-            let blob = fqzcomp::compress(&refs, 0)?;
+            // fqzcomp has NO zero-length representation -- it returns NULL for an
+            // empty read, aborting the whole compress. `SEQ=*` records (l_seq 0) are
+            // routine: every secondary alignment from `bwa -a` or `minimap2` is one.
+            // Feed fqz only the non-empty qualities. Decode re-inserts the empties
+            // because it reconstructs `l_seq` per record from the SEQUENCE streams,
+            // independently of this blob -- so no format field is needed to say which
+            // records were skipped, and `record_count` still counts every record.
+            let refs: Vec<&[u8]> = reoriented
+                .iter()
+                .filter(|v| !v.is_empty())
+                .map(|v| v.as_slice())
+                .collect();
+            // A block in which EVERY record is `SEQ=*` has nothing to encode; an empty
+            // blob is the honest representation and decode handles it symmetrically.
+            let blob = if refs.is_empty() {
+                Vec::new()
+            } else {
+                fqzcomp::compress(&refs, 0)?
+            };
             Ok(((end - start) as u32, blob))
         })
         .collect();
@@ -883,7 +978,7 @@ fn compress_quality_fqz_parallel(
             h.update(&block);
             h.sum()
         };
-        result.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        result.extend_from_slice(&fqz_block_len_u32(block.len())?.to_le_bytes());
         result.extend_from_slice(&record_count.to_le_bytes());
         result.extend_from_slice(&crc.to_le_bytes());
         result.extend_from_slice(&block);
@@ -1028,6 +1123,103 @@ mod rss_bound_tests {
             },
         };
         let lvl = resolve_compress_level(&cfg);
-        assert!(lvl == 1 || lvl == 2, "auto must resolve to L1 or L2, got {lvl}");
+        assert!(
+            lvl == 1 || lvl == 2,
+            "auto must resolve to L1 or L2, got {lvl}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod level_override_tests {
+    use super::*;
+
+    /// `overridden_by_level` tells default from explicit by comparing against
+    /// `AdvancedOptions::default()`. That only works while no default coincides with a
+    /// preset value — if it ever did, a user who typed that value would be told nothing
+    /// and still be overridden. Pin the premise, not just the code.
+    #[test]
+    fn defaults_are_not_preset_values() {
+        let d = AdvancedOptions::default();
+        for l in &BZ_LEVELS {
+            assert_ne!(
+                d.chunk_size, l.chunk_size,
+                "default chunk_size equals level {}'s preset: the override warning goes silent",
+                l.level
+            );
+            assert_ne!(
+                d.compress_window, l.window,
+                "default compress_window equals level {}'s preset: the warning goes silent",
+                l.level
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_config_value_is_reported_as_overridden() {
+        let d = AdvancedOptions::default();
+        let l = &BZ_LEVELS[1]; // level 2: chunk_size 1_500_000, window 6
+        let opts = AdvancedOptions {
+            chunk_size: 777_777,
+            compress_window: 2,
+            ..d.clone()
+        };
+        let hits = overridden_by_level(&opts, l);
+        assert_eq!(
+            hits,
+            vec![
+                ("chunk_size", 777_777, l.chunk_size),
+                ("compress_window", 2, l.window),
+            ],
+            "both explicitly-configured keys must be reported"
+        );
+    }
+
+    #[test]
+    fn untouched_config_reports_nothing() {
+        let d = AdvancedOptions::default();
+        for l in &BZ_LEVELS {
+            assert!(
+                overridden_by_level(&d, l).is_empty(),
+                "a default config must not warn about level {}",
+                l.level
+            );
+        }
+    }
+
+    /// A configured value that happens to MATCH the preset is not an override.
+    #[test]
+    fn a_config_value_equal_to_the_preset_is_not_an_override() {
+        let l = &BZ_LEVELS[2];
+        let opts = AdvancedOptions {
+            chunk_size: l.chunk_size,
+            compress_window: l.window,
+            ..AdvancedOptions::default()
+        };
+        assert!(overridden_by_level(&opts, l).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fqz_frame_width_tests {
+    use super::fqz_block_len_u32;
+
+    /// A 4 GiB block cannot be described by the frame's u32 length field. Testing
+    /// this by actually building such a block is not feasible, so the width check
+    /// is a pure function and the boundary is tested directly -- no allocation.
+    #[test]
+    fn fqz_block_len_refuses_a_block_the_frame_cannot_describe() {
+        assert_eq!(fqz_block_len_u32(0).unwrap(), 0);
+        // The largest describable block must still be accepted: an off-by-one here
+        // would reject valid archives.
+        assert_eq!(fqz_block_len_u32(u32::MAX as usize).unwrap(), u32::MAX);
+
+        let err = fqz_block_len_u32(u32::MAX as usize + 1)
+            .expect_err("a block over 4 GiB must be refused, not truncated")
+            .to_string();
+        assert!(
+            err.contains("fqz_block_size"),
+            "the error must name the knob to turn down, got: {err}"
+        );
     }
 }

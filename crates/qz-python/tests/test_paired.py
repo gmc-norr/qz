@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Roundtrip tests for paired (R1/R2) I/O through the qz Python bindings.
+"""Roundtrip and routing tests for paired (R1/R2) I/O through the qz Python bindings.
 
 Covers the list-input compress (one path = single-end, two = paired) and the two
 paired-decode shapes: split (separate `_R1.fastq`/`_R2.fastq`) and interleaved
 (one stream, R1/R2 records alternating).
+
+Also covers `decompress`'s ROUTER: which archive kinds this single-output API
+accepts, and the message each rejected kind gets. The binding resolves the kind
+once (`ArchiveKind::of`) and hands it to the library, so every one of those
+decisions is made from the front header before any decode begins.
 
 Self-contained: synthetic FASTQ, no pytest. Run with the interpreter the `qz`
 extension is built into:
@@ -149,6 +154,179 @@ def test_paired_without_split_or_interleaved_errors(work):
         pass
 
 
+def _header_only_archive(path, archive_type):
+    """Write an 18-byte v5 front header declaring `archive_type`, and nothing else.
+
+    The three rejections below are decided from that one byte, before any decode
+    is attempted, so a header is a sufficient fixture for them -- they exercise
+    the binding's ROUTER. Building the real thing is not an option here: the
+    binding's own `compress` produces only single-end (0) and paired (1); a
+    reference (2) or paired-cluster (5) archive needs the `qz` CLI, and this
+    suite deliberately has no binary dependency.
+
+    Each test asserts the ROUTER's message, not merely that something raised: a
+    truncated header raises `RuntimeError` from the decoder too, so
+    `except RuntimeError: pass` alone would stay green with the routing deleted.
+    """
+    hdr = bytearray(18)
+    hdr[0:2] = b"QZ"
+    hdr[2] = 5  # ARCHIVE_VERSION_CHUNK_MAJOR
+    hdr[3] = archive_type
+    hdr[4:8] = (18).to_bytes(4, "little")
+    with open(path, "wb") as fh:
+        fh.write(bytes(hdr))
+    return path
+
+
+def _expect_message(fn, needle, what):
+    try:
+        fn()
+    except RuntimeError as e:
+        if needle not in str(e):
+            raise AssertionError(f"{what}: wrong error, got {e!r}") from None
+        return
+    raise AssertionError(f"{what}: expected an error, got success")
+
+
+def test_reference_archive_without_split_or_interleaved_errors(work):
+    """A paired-reference (type 2) archive reconstructs TWO files, so the
+    single-output API rejects it with the CLI/interleaved hint."""
+    arc = _header_only_archive(os.path.join(work, "ref.qz"), 2)
+    _expect_message(
+        lambda: qz.decompress(arc, os.path.join(work, "r_out.fastq"), working_dir=work),
+        "reference archives must be decompressed with the CLI",
+        "type-2 plain decode",
+    )
+
+
+def test_paired_cluster_archive_errors(work):
+    """A paired-cluster (type 5) archive needs two exact `-o` paths, which this
+    API cannot express, so it is rejected rather than half-decoded."""
+    arc = _header_only_archive(os.path.join(work, "clp.qz"), 5)
+    _expect_message(
+        lambda: qz.decompress(arc, os.path.join(work, "c_out.fastq"), working_dir=work),
+        "paired cluster archives must be decompressed with the CLI",
+        "type-5 plain decode",
+    )
+    # The hint must name the shape the CLI actually accepts for this kind: TWO
+    # exact `-o` paths. `-o <prefix>` is the paired/reference rule, and following
+    # it here gets the user a second rejection from the CLI.
+    _expect_message(
+        lambda: qz.decompress(arc, os.path.join(work, "c_out.fastq"), working_dir=work),
+        "`qz decompress -o <R1> <R2>`",
+        "type-5 plain decode hint",
+    )
+
+
+def test_paired_cluster_split_errors(work):
+    """split=True uses `output` as a PREFIX; paired cluster needs two exact
+    paths, so it gets its own message rather than the prefix expansion."""
+    arc = _header_only_archive(os.path.join(work, "clp2.qz"), 5)
+    _expect_message(
+        lambda: qz.decompress(arc, os.path.join(work, "c_pfx"), split=True, working_dir=work),
+        "not split",
+        "type-5 split decode",
+    )
+
+
+# The three tests above pin what the router REJECTS. These four pin the other
+# half of the contract: archive kinds/paths the router must let PASS THROUGH
+# untouched. Each uses the same header-only fixture, but the assertion is the
+# mirror image of `_expect_message`'s usual job: a header-only archive that
+# reaches the real decoder fails with the decoder's OWN truncated-header
+# message ("Invalid v5 archive: header truncated" -- confirmed empirically,
+# not assumed: this is what `compression::FixedHeader::parse_v5` raises for
+# every one of these fixtures before any kind-specific decode logic runs), not
+# any string from this file's own router. That is what discriminates "passed
+# through correctly" from "the router wrongly grew a rejection arm here" --
+# asserting only `except RuntimeError` would pass either way, since the
+# decoder also raises RuntimeError.
+
+
+def test_cluster_single_decode_is_not_rejected(work):
+    """A single-end cluster (type 3) archive has `output_contract() == Single`,
+    so plain decode (no split, no interleaved) must NOT hit any of the router's
+    two-mate rejection arms -- there is no dedicated ClusterSingle case in the
+    `match kind` block at all, on purpose. This is half of the case the
+    deleted `is_reference_single_archive` predicate existed to keep decodable
+    (see test_single_reference_decode_is_not_rejected for the other half)."""
+    arc = _header_only_archive(os.path.join(work, "cls.qz"), 3)
+    _expect_message(
+        lambda: qz.decompress(arc, os.path.join(work, "cls_out.fastq"), working_dir=work),
+        "Invalid v5 archive: header truncated",
+        "type-3 plain decode",
+    )
+
+
+def test_single_reference_decode_is_not_rejected(work):
+    """A single-end reference (type 4) archive is likewise single-output
+    (`output_contract() == Single`) and must pass through the router
+    untouched. Same discriminating technique as the type-3 test above."""
+    arc = _header_only_archive(os.path.join(work, "sref.qz"), 4)
+    _expect_message(
+        lambda: qz.decompress(arc, os.path.join(work, "sref_out.fastq"), working_dir=work),
+        "Invalid v5 archive: header truncated",
+        "type-4 plain decode",
+    )
+
+
+def test_paired_reference_split_is_not_rejected(work):
+    """split=True on a paired-reference (type 2) archive shares the `Prefix`
+    output contract with plain paired, so it must reach
+    `compression::decompress_with_kind` (-> `reference::decompress_reference`)
+    -- not either split rejection ("not split" for `TwoExact`, or "split=True
+    is only valid for paired..." for the `Single`/`None` fallback). A
+    header-only fixture cannot complete the real reference decode, but which
+    error surfaces still discriminates passthrough from a wrongly-added
+    reject arm; the real success path (byte-identical R1/R2 after split) is
+    exercised by test_compress_paired_split_roundtrip above for the
+    plain-paired sibling archive type -- this suite has no `qz` CLI dependency
+    to build a genuine reference archive fixture (see `_header_only_archive`'s
+    docstring)."""
+    arc = _header_only_archive(os.path.join(work, "refsplit.qz"), 2)
+    _expect_message(
+        lambda: qz.decompress(
+            arc, os.path.join(work, "refsplit_pfx"), split=True, working_dir=work
+        ),
+        "Invalid v5 archive: header truncated",
+        "type-2 split decode",
+    )
+
+
+def _legacy_v4_archive(path):
+    """An 18-byte v4 front header carrying the legacy paired marker at byte 8
+    (0xF0) -- mirrors
+    `legacy_archives_are_rejected_with_a_recompress_hint_by_every_entry_point`
+    in crates/qz-lib/tests/archive_kind.rs. `ArchiveKind::of` answers `None`
+    for this (not v5, so it is not any of the six wire variants), which is the
+    same answer it gives for stdin; the binding's router has no `None`-specific
+    rejection on plain decode, so the fixture must reach the library's own
+    legacy-marker bail."""
+    hdr = bytearray(18)
+    hdr[0:2] = b"QZ"
+    hdr[2] = 4  # ARCHIVE_VERSION (v4, not v5 chunk-major)
+    hdr[4:8] = (18).to_bytes(4, "little")
+    hdr[8] = 0xF0  # legacy paired marker
+    with open(path, "wb") as fh:
+        fh.write(bytes(hdr))
+    return path
+
+
+def test_legacy_archive_reaches_recompress_hint(work):
+    """A legacy (non-v5) archive classifies as `ArchiveKind::of() == None`.
+    Plain decode has no special case for `None` in the router, so it must fall
+    through to `compression::decompress_with_kind`'s own legacy-marker bail
+    with the actionable recompress hint -- the same message every other entry
+    point (`verify`, `decompress_interleaved`, `decompress_to_writer`) gives,
+    not a routing-specific or a bare parse-failure message."""
+    arc = _legacy_v4_archive(os.path.join(work, "legacy.qz"))
+    _expect_message(
+        lambda: qz.decompress(arc, os.path.join(work, "legacy_out.fastq"), working_dir=work),
+        "legacy archive no longer supported",
+        "legacy plain decode",
+    )
+
+
 def main():
     tests = [
         test_compress_paired_split_roundtrip,
@@ -157,6 +335,13 @@ def main():
         test_split_on_single_end_errors,
         test_interleaved_and_split_mutually_exclusive,
         test_paired_without_split_or_interleaved_errors,
+        test_reference_archive_without_split_or_interleaved_errors,
+        test_paired_cluster_archive_errors,
+        test_paired_cluster_split_errors,
+        test_cluster_single_decode_is_not_rejected,
+        test_single_reference_decode_is_not_rejected,
+        test_paired_reference_split_is_not_rejected,
+        test_legacy_archive_reaches_recompress_hint,
     ]
     failed = 0
     for t in tests:

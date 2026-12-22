@@ -566,7 +566,14 @@ fn decode_columns(data: &[u8], num_reads: usize) -> Result<(usize, Vec<DecodedCo
                 RawCol::ConstStr(b) => Ok(DecodedCol::ConstStr(b.to_vec())),
                 RawCol::ConstNum(v) => Ok(DecodedCol::ConstNum(*v)),
                 RawCol::StrBlob(comp) => {
-                    let stream = bsc::decompress_parallel(comp)?;
+                    // Variable-length column (one length-varint + bytes per record).
+                    // Cap the decode at the per-record encode cap so a crafted blob
+                    // cannot force a huge allocation before the per-entry bounds
+                    // checks below get a chance to run.
+                    let stream = bsc::decompress_parallel_max(
+                        comp,
+                        crate::compression::codecs::stream_decode_cap(num_reads),
+                    )?;
                     // Each entry consumes >=1 stream byte (its length varint), so a
                     // valid stream has >= num_reads bytes; cap the pre-allocation at
                     // the stream size so a crafted huge `num_reads` can't OOM-abort
@@ -591,7 +598,12 @@ fn decode_columns(data: &[u8], num_reads: usize) -> Result<(usize, Vec<DecodedCo
                     Ok(DecodedCol::StrCol { stream, spans })
                 }
                 RawCol::NumBlob(comp) => {
-                    let stream = bsc::decompress_parallel(comp)?;
+                    // Variable-length delta-varint column — same bound rationale as
+                    // the StrBlob arm above.
+                    let stream = bsc::decompress_parallel_max(
+                        comp,
+                        crate::compression::codecs::stream_decode_cap(num_reads),
+                    )?;
                     // Cap pre-allocation at the stream size (each entry is >=1 varint
                     // byte) — see the StrBlob arm for the rationale.
                     let mut vals = Vec::with_capacity(num_reads.min(stream.len() + 1));
@@ -643,6 +655,25 @@ fn render_record(out: &mut Vec<u8>, cols: &[DecodedCol], token_count: usize, i: 
     }
 }
 
+/// Fallibly allocate `n` empty header record `Vec`s.
+///
+/// `n` (= `num_reads`) is an untrusted archive field. When a generic-token block
+/// has only CONSTANT columns (or `token_count == 0`), no per-record byte is
+/// consumed from any stream, so `num_reads` is NOT bounded by the payload size and
+/// a crafted ~11-byte block can claim billions of records — driving a
+/// `num_reads * size_of::<Vec<u8>>()` allocation (~96 GB at `u32::MAX`) that aborts
+/// the process. `try_reserve_exact` turns an over-large request into a clean error
+/// instead of an allocator abort. (Blocks with a variable column are already
+/// bounded by that column's decompressed stream length in `decode_columns`.)
+fn alloc_header_records(n: usize) -> Result<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| {
+        anyhow::anyhow!("header_token: cannot allocate {n} header records (corrupt archive?)")
+    })?;
+    out.resize_with(n, Vec::new);
+    Ok(out)
+}
+
 /// Decode to per-record header byte vectors (materialize-all path; one output
 /// `Vec` per record is inherent to the return type).
 ///
@@ -653,14 +684,11 @@ fn render_record(out: &mut Vec<u8>, cols: &[DecodedCol], token_count: usize, i: 
 pub(super) fn decompress_generic_token(data: &[u8], num_reads: usize) -> Result<Vec<Vec<u8>>> {
     let (token_count, cols) = decode_columns(data, num_reads)?;
     use rayon::prelude::*;
-    Ok((0..num_reads)
-        .into_par_iter()
-        .map(|i| {
-            let mut out = Vec::new();
-            render_record(&mut out, &cols, token_count, i);
-            out
-        })
-        .collect())
+    let mut out = alloc_header_records(num_reads)?;
+    out.par_iter_mut().enumerate().for_each(|(i, rec)| {
+        render_record(rec, &cols, token_count, i);
+    });
+    Ok(out)
 }
 
 /// Decode directly into the varint-framed stream `([varint len][bytes])*` that the
@@ -673,6 +701,16 @@ pub(super) fn decompress_generic_token_to_varint(data: &[u8], num_reads: usize) 
     // No `num_reads == 0` short-circuit — `decode_columns` must validate the body
     // (see `decompress_generic_token`). A well-formed empty body yields an empty stream.
     let (token_count, cols) = decode_columns(data, num_reads)?;
+    // Each record contributes at least its length varint (>=1 byte), so `num_reads`
+    // is a lower bound on the output stream. Probe that allocation before building
+    // so an unallocatable count (crafted all-const block) errors cleanly rather than
+    // OOM-ing while the parallel workers materialize it.
+    {
+        let mut probe: Vec<u8> = Vec::new();
+        probe.try_reserve(num_reads).map_err(|_| {
+            anyhow::anyhow!("header_token: cannot allocate {num_reads}-record header stream (corrupt archive?)")
+        })?;
+    }
     use rayon::prelude::*;
     const CHUNK: usize = 8192;
     let chunks: Vec<Vec<u8>> = (0..num_reads)
@@ -697,6 +735,22 @@ pub(super) fn decompress_generic_token_to_varint(data: &[u8], num_reads: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alloc_header_records_rejects_absurd_count() {
+        // A crafted all-const generic-token block can claim a huge record count with
+        // a tiny payload. The fallible allocation must return an Err (not abort the
+        // process) for a count no machine can satisfy. usize::MAX/2 * 24 bytes
+        // exceeds any real memory, so this is deterministic on every host.
+        assert!(alloc_header_records(usize::MAX / 2).is_err());
+    }
+
+    #[test]
+    fn alloc_header_records_small_count_ok() {
+        let v = alloc_header_records(3).unwrap();
+        assert_eq!(v.len(), 3);
+        assert!(v.iter().all(|r| r.is_empty()));
+    }
 
     #[test]
     fn parse_canonical_u64_rules() {

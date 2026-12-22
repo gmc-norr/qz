@@ -93,6 +93,39 @@ impl RawBamRecord {
                     len
                 )
             })?;
+
+        // SAM spec: the summed length of the query-consuming CIGAR ops (M/I/S/=/X) must
+        // equal the length of SEQ. samtools only WARNS on a violation, so such records
+        // reach us from real pipelines -- and the encoder used to accept one and silently
+        // truncate it (`if query_pos < nibbles.len()`), while decode derived a different
+        // l_seq from the streams. The archive then failed to decode, after compress had
+        // already exited 0.
+        //
+        // Decided ONCE, here, rather than left to each stream builder: reject. A record
+        // whose CIGAR and SEQ disagree has no single correct interpretation, and refusing
+        // it loudly at read time is strictly better than emitting an archive nothing can
+        // read. Records with no CIGAR (`n_cigar_op == 0`) or no sequence (`SEQ = *`,
+        // `l_seq == 0`) are exempt -- both are legal and carry nothing to disagree about.
+        let n_cigar = self.n_cigar_op() as usize;
+        if n_cigar > 0 && l_seq > 0 {
+            let mut query_len: u64 = 0;
+            for i in 0..n_cigar {
+                let off = read_name_end + 4 * i;
+                let raw = u32::from_le_bytes(self.data[off..off + 4].try_into().unwrap());
+                let (op, oplen) = ((raw & 0xF) as u8, (raw >> 4) as u64);
+                // M=0, I=1, S=4, ==7, X=8 consume query bases.
+                if matches!(op, 0 | 1 | 4 | 7 | 8) {
+                    query_len += oplen;
+                }
+            }
+            if query_len != l_seq as u64 {
+                anyhow::bail!(
+                    "BAM record CIGAR query length ({query_len}) != l_seq ({l_seq}); the \
+                     record is malformed (samtools only warns about this). Fix or filter \
+                     the input — encoding it would produce an archive that cannot be decoded"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -243,17 +276,26 @@ pub enum SortOrder {
 /// explicit value (e.g. `queryname`, `unsorted`), and `SortOrder::Unknown`
 /// when the header has no `@HD` line or no `SO:` tag.
 pub fn parse_sort_order(header_raw: &[u8]) -> SortOrder {
-    let text = std::str::from_utf8(header_raw).unwrap_or("");
-    for line in text.lines() {
-        if !line.starts_with("@HD") {
+    // Scanned as BYTES, not as one UTF-8 string. `from_utf8(header).unwrap_or("")` meant a
+    // SINGLE invalid byte anywhere in the header -- in a @CO comment, a tool's command
+    // line, a sample name -- collapsed the whole header to "", so no @HD line was found,
+    // the sort order came back `Unknown`, and the hard `SO:queryname` REJECTION silently
+    // became a warning. An unsorted BAM then compressed, which is also what makes the
+    // unbounded consensus prepend reachable. The @HD line is ASCII by spec, so it stays
+    // readable even when some other line is not; only the SO: value itself is decoded,
+    // and lossily, since it is only used for comparison and for the error message.
+    for line in header_raw.split(|&b| b == b'\n') {
+        if !line.starts_with(b"@HD") {
             continue;
         }
-        for field in line.split('\t').skip(1) {
-            if let Some(value) = field.strip_prefix("SO:") {
-                return if value == "coordinate" {
+        for field in line.split(|&b| b == b'\t').skip(1) {
+            if let Some(value) = field.strip_prefix(b"SO:") {
+                // Trim a trailing CR so a CRLF header is not read as `SO:coordinate\r`.
+                let value = value.strip_suffix(b"\r").unwrap_or(value);
+                return if value == b"coordinate" {
                     SortOrder::Coordinate
                 } else {
-                    SortOrder::Other(value.to_string())
+                    SortOrder::Other(String::from_utf8_lossy(value).into_owned())
                 };
             }
         }
@@ -273,8 +315,48 @@ pub struct RawBamReader<R: Read> {
     pub ref_dict_bytes: Vec<u8>,
 }
 
+/// The 28-byte empty BGZF block every complete BGZF file ends with (SAM spec §4.1.2).
+const BGZF_EOF_MARKER: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02,
+    0x00, 0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Refuse a BAM with no BGZF EOF marker: it is truncated.
+///
+/// Truncation at a BGZF block boundary leaves a stream of perfectly valid blocks, so the
+/// reader reaches a clean record boundary and stops — bz compressed the fragment as if it
+/// were the whole file and exited 0. A user whose download was cut short would get a
+/// "successful" archive and could delete the original. samtools warns about exactly this
+/// ("EOF marker is absent"); refusing is stronger, and the input is genuinely incomplete.
+///
+/// A file too short to hold the marker is likewise not a complete BAM.
+fn check_bgzf_eof_marker(path: &std::path::Path) -> Result<()> {
+    use std::io::{Read as _, Seek as _};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len < BGZF_EOF_MARKER.len() as u64 {
+        anyhow::bail!(
+            "{} is only {len} bytes — too short to be a complete BAM",
+            path.display()
+        );
+    }
+    f.seek(std::io::SeekFrom::End(-(BGZF_EOF_MARKER.len() as i64)))?;
+    let mut tail = [0u8; BGZF_EOF_MARKER.len()];
+    f.read_exact(&mut tail)?;
+    if tail != BGZF_EOF_MARKER {
+        anyhow::bail!(
+            "{} has no BGZF EOF marker — the file is TRUNCATED (an interrupted download or \
+             copy). Compressing it would produce an archive holding only part of the data. \
+             Re-fetch the file, or check it with `samtools quickcheck`.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 impl RawBamReader<bgzf::io::Reader<std::io::BufReader<std::fs::File>>> {
     pub fn from_path(path: &std::path::Path) -> Result<Self> {
+        check_bgzf_eof_marker(path)?;
         let file = std::fs::File::open(path)?;
         let buf = std::io::BufReader::with_capacity(4 * 1024 * 1024, file);
         Self::new(bgzf::io::Reader::new(buf)).map_err(|e| wrap_bam_open_error(e, path))
@@ -283,6 +365,7 @@ impl RawBamReader<bgzf::io::Reader<std::io::BufReader<std::fs::File>>> {
 
 impl RawBamReader<bgzf::io::MultithreadedReader<std::io::BufReader<std::fs::File>>> {
     pub fn from_path_mt(path: &std::path::Path, worker_count: NonZeroUsize) -> Result<Self> {
+        check_bgzf_eof_marker(path)?;
         let file = std::fs::File::open(path)?;
         let buf = std::io::BufReader::with_capacity(4 * 1024 * 1024, file);
         Self::new(bgzf::io::MultithreadedReader::with_worker_count(

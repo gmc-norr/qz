@@ -412,16 +412,6 @@ pub fn write_u64(output: &mut Vec<u8>, value: u64) {
     output.extend_from_slice(&value.to_le_bytes());
 }
 
-/// Read a little-endian u64
-pub fn read_u64(data: &[u8], offset: &mut usize) -> Option<u64> {
-    if *offset + 8 > data.len() {
-        return None;
-    }
-    let bytes: [u8; 8] = data[*offset..*offset + 8].try_into().ok()?;
-    *offset += 8;
-    Some(u64::from_le_bytes(bytes))
-}
-
 /// Zigzag-encode a signed value then LEB128 (reuses write_varint).
 /// Zigzag maps small-magnitude signed values to small unsigned values so the
 /// LEB128 stays compact for both signs. `wrapping_shl` avoids a debug-mode

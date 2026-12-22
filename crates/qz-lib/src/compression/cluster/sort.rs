@@ -22,6 +22,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::compression::cluster::checksum::{hash_pair, hash_record};
+use crate::io::fastq::{LineEnding, LineTerminator};
 use crate::compression::dna_utils::{
     canonicalize_open_syncmer_strand, reverse_complement_canonical,
     strand_symmetric_open_syncmer_hash_pos,
@@ -121,26 +122,118 @@ impl Record {
     }
 }
 
+/// How many trailing CR/LF bytes a line ended with, and where its content stops.
+///
+/// The previous form tested only for `\n`, which left the `\r` of a CRLF line INSIDE
+/// the field: a header came back as `header\r` and a sequence as `ACGT\r`. Sequence and
+/// quality both carried it so their lengths still matched and the corruption stayed
+/// invisible, while the hardcoded `+` line lost it — a silent formatting change that
+/// cluster's checksum could not see, because it hashes only header/sequence/quality.
+#[inline]
+fn line_end(buf: &[u8]) -> (usize, LineTerminator) {
+    let mut end = buf.len();
+    while end > 0 && matches!(buf[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    (end, LineTerminator::classify(&buf[end..]))
+}
+
+/// Hold every line of every record to the file's ONE line ending.
+///
+/// `peek_text_layout` reads only the FIRST record, so on its own it cannot stop a later
+/// record from carrying a different ending. Returning a byte COUNT hid that: a later `\n`
+/// in a CRLF file counted 1 and came back as `\r`, and a `\r\r` counted 2 and came back
+/// as `\r\n` — same length, different bytes. Neither the output size nor cluster's deep
+/// verify could see it, because that checksum hashes header/sequence/quality, not the
+/// terminators.
+fn require_layout(
+    term: LineTerminator,
+    layout: &mut Option<LineEnding>,
+    line: &str,
+    header: &[u8],
+) -> Result<()> {
+    let read = String::from_utf8_lossy(&header[..header.len().min(64)]);
+    let Some(observed) = term.line_ending() else {
+        bail!(
+            "Invalid FASTQ for --cluster: the {line} line of read {read} ends with a \
+             malformed or missing line terminator ({term:?}). Cluster mode stores one line \
+             ending for the whole file and would re-emit different bytes here."
+        );
+    };
+    match *layout {
+        None => *layout = Some(observed),
+        Some(known) if known == observed => {}
+        Some(known) => bail!(
+            "Invalid FASTQ for --cluster: mixed line endings — this file starts {known:?} but \
+             the {line} line of read {read} is {observed:?}. Cluster mode stores one line \
+             ending for the whole file."
+        ),
+    }
+    Ok(())
+}
+
 /// Read the next 4-line record into a fresh `Record`, or return `None` at EOF.
-fn read_record(r: &mut dyn BufRead) -> Result<Option<Record>> {
+///
+/// Returns the record and the byte length of the QUALITY line's terminator, which is
+/// the file's final-terminator length once the last record has been read.
+fn read_record(
+    r: &mut dyn BufRead,
+    layout: &mut Option<LineEnding>,
+) -> Result<Option<(Record, usize)>> {
     let mut buf = Vec::with_capacity(512);
 
     // Line 1: header
     if r.read_until(b'\n', &mut buf)? == 0 {
         return Ok(None);
     }
-    let h_end = if buf.last() == Some(&b'\n') { buf.len() - 1 } else { buf.len() };
+    let (h_end, h_term) = line_end(&buf);
+    // A blank line — or anything not starting with '@' — is not a record header. The
+    // standard reader refuses these; without the same check here the four-line window
+    // SHIFTS by one and the failure surfaces three lines later as a confusing "'+'
+    // separator repeats the read id" or "missing seq line". Same refusal, named properly.
+    if h_end == 0 {
+        return Err(anyhow!(
+            "Invalid FASTQ for --cluster: a blank line where a record header was expected. \
+             qz reproduces its input byte for byte and has nowhere to record a blank line, \
+             so it will not silently drop one. This also covers a file that ends with two \
+             newlines. Strip the blank lines first, e.g. `grep -v '^$' IN > OUT`."
+        ));
+    }
+    if buf[0] != b'@' {
+        return Err(anyhow!(
+            "Invalid FASTQ for --cluster: record header must start with '@', got {:?}",
+            String::from_utf8_lossy(&buf[..h_end.min(32)])
+        ));
+    }
+    require_layout(h_term, layout, "header", &buf[..h_end])?;
 
     // Line 2: seq
     let ss = buf.len();
     if r.read_until(b'\n', &mut buf)? == 0 {
         return Err(anyhow!("truncated FASTQ: missing seq line"));
     }
-    let se = if buf.last() == Some(&b'\n') { buf.len() - 1 } else { buf.len() };
+    let (se, s_term) = line_end(&buf);
+    require_layout(s_term, layout, "sequence", &buf[..h_end])?;
 
-    // Line 3: '+' line (discard content)
+    // Line 3: the '+' separator. Its CONTENT is not stored, so a `+id` form cannot be
+    // reproduced — and cluster's checksum hashes only header/sequence/quality, so it
+    // could not catch the loss either. Refuse at ingestion rather than silently emit a
+    // bare `+`. Checked HERE, not from `peek_text_layout`, because that reads only the
+    // first record and cluster's own reader is the choke point every record passes.
+    let ps = buf.len();
     if r.read_until(b'\n', &mut buf)? == 0 {
         return Err(anyhow!("truncated FASTQ: missing '+' line"));
+    }
+    let (pe, p_term) = line_end(&buf);
+    require_layout(p_term, layout, "separator", &buf[..h_end])?;
+    if buf[ps..pe] != *b"+" {
+        return Err(anyhow!(
+            "Invalid FASTQ for --cluster: the '+' separator repeats the read id ({:?}). \
+             Cluster mode does not store the separator's content and would silently \
+             rewrite it to a bare '+'. Compress this file without --cluster, or strip \
+             the ids from the '+' lines first.",
+            String::from_utf8_lossy(&buf[ps..pe.min(ps + 32)])
+        ));
     }
 
     // Line 4: qual
@@ -148,7 +241,15 @@ fn read_record(r: &mut dyn BufRead) -> Result<Option<Record>> {
     if r.read_until(b'\n', &mut buf)? == 0 {
         return Err(anyhow!("truncated FASTQ: missing qual line"));
     }
-    let qe = if buf.last() == Some(&b'\n') { buf.len() - 1 } else { buf.len() };
+    let (qe, q_term) = line_end(&buf);
+    // The quality line is the ONE place a short terminator is legal: at EOF the file may
+    // stop early, and that length is exactly what the v5 footer records. Anything else must
+    // still be the file's own ending — a `\n` in a CRLF file or a `\r\r` anywhere would be
+    // re-emitted as a same-length DIFFERENT byte run.
+    if q_term != LineTerminator::None {
+        require_layout(q_term, layout, "quality", &buf[..h_end])?;
+    }
+    let qual_term = q_term.len();
 
     // Mirror the standard reader (`io/fastq.rs`): sequence and quality lengths MUST match.
     // Cluster decode reconstructs each record's sequence boundary purely from its quality
@@ -163,7 +264,7 @@ fn read_record(r: &mut dyn BufRead) -> Result<Option<Record>> {
         ));
     }
 
-    Ok(Some(Record { buf, h_end, ss, se, qs, qe }))
+    Ok(Some((Record { buf, h_end, ss, se, qs, qe }, qual_term)))
 }
 
 // ── Pass 0: splitter sampling ─────────────────────────────────────────────────
@@ -184,12 +285,14 @@ fn compute_splitters(path: &Path) -> Result<Vec<u64>> {
     let mut reader = open_maybe_gz(path)?;
     let mut keys: Vec<u64> = Vec::with_capacity(SAMPLE_READS.min(1 << 20));
     let mut batch: Vec<Vec<u8>> = Vec::with_capacity(SPLITTER_BATCH);
+    // Learned from the first record and enforced on every later one.
+    let mut layout: Option<LineEnding> = None;
     while keys.len() < SAMPLE_READS {
         let want = (SAMPLE_READS - keys.len()).min(SPLITTER_BATCH);
         batch.clear();
         while batch.len() < want {
-            match read_record(&mut *reader)? {
-                Some(rec) => batch.push(rec.seq().to_vec()),
+            match read_record(&mut *reader, &mut layout)? {
+                Some((rec, _)) => batch.push(rec.seq().to_vec()),
                 None => break,
             }
         }
@@ -307,11 +410,17 @@ fn parse_bucket(data: &[u8]) -> Result<Vec<ClusteredRecord>> {
 /// **Bounded RAM**: at most one bucket's raw bytes plus one bucket's parsed
 /// `Vec<ClusteredRecord>` are resident at a time.  The callback controls what
 /// the caller retains.
+/// Also returns the FINAL record's quality-line terminator length per output, which is
+/// a property of the FILE and survives reordering: cluster drops read ORDER, but "this
+/// file ends with N terminator bytes" is still well defined and must be reproduced.
 pub(crate) fn cluster_sort_single(
     input: &Path,
     work: &Path,
     mut on_record: impl FnMut(&ClusteredRecord) -> Result<()>,
-) -> Result<(u128, u64)> {
+) -> Result<(u128, u64, [u8; 2])> {
+    // Single output: the same value goes in both footer slots so nothing reads an
+    // uninitialised one.
+    let mut final_terminator_len: usize = 0;
     std::fs::create_dir_all(work)
         .with_context(|| format!("create work dir {:?}", work))?;
 
@@ -365,6 +474,8 @@ pub(crate) fn cluster_sort_single(
     let mut arena: Vec<u8> = Vec::with_capacity(BATCH * 512);
     let mut meta: Vec<(u64, usize, usize, usize, usize, usize, usize)> =
         Vec::with_capacity(BATCH);
+    // Learned from the first record and enforced on every later one.
+    let mut layout: Option<LineEnding> = None;
 
     loop {
         arena.clear();
@@ -373,8 +484,9 @@ pub(crate) fn cluster_sort_single(
         // Fill a batch
         let t_fill = Instant::now();
         while meta.len() < BATCH {
-            match read_record(&mut *reader)? {
-                Some(rec) => {
+            match read_record(&mut *reader, &mut layout)? {
+                Some((rec, qual_term)) => {
+                    final_terminator_len = qual_term;
                     let idx = nreads;
                     nreads += 1;
 
@@ -556,7 +668,7 @@ pub(crate) fn cluster_sort_single(
         );
     }
 
-    Ok((checksum, nreads))
+    Ok((checksum, nreads, [final_terminator_len as u8; 2]))
 }
 
 // ── Paired bucket entry layout ────────────────────────────────────────────────
@@ -717,12 +829,17 @@ fn parse_pair_bucket(data: &[u8]) -> Result<Vec<PairEntry>> {
 ///
 /// **Bounded RAM**: at most one bucket's raw bytes plus one bucket's parsed entries are
 /// resident at a time. Pass 1 streams record-by-record.
+/// Also returns the FINAL record's quality-line terminator length per output, which is
+/// a property of the FILE and survives reordering: cluster drops read ORDER, but "this
+/// file ends with N terminator bytes" is still well defined and must be reproduced.
 pub(crate) fn cluster_sort_paired(
     r1_path: &Path,
     r2_path: &Path,
     work: &Path,
     mut on_pair: impl FnMut(&ClusteredRecord, &ClusteredRecord) -> Result<()>,
-) -> Result<(u128, u64)> {
+) -> Result<(u128, u64, [u8; 2])> {
+    // Per mate: R1 and R2 are separate files and either may end unterminated.
+    let mut final_terminator_len: [usize; 2] = [0, 0];
     std::fs::create_dir_all(work)
         .with_context(|| format!("create work dir {:?}", work))?;
 
@@ -788,6 +905,9 @@ pub(crate) fn cluster_sort_paired(
     // Arena stores consecutive pairs' raw bytes; `meta` records each pair's ranges.
     let mut arena: Vec<u8> = Vec::with_capacity(PAIR_BATCH * 1024);
     let mut meta: Vec<PairRanges> = Vec::with_capacity(PAIR_BATCH);
+    // Learned from the first record and enforced on every later one.
+    let mut layout1: Option<LineEnding> = None;
+    let mut layout2: Option<LineEnding> = None;
 
     loop {
         arena.clear();
@@ -795,10 +915,11 @@ pub(crate) fn cluster_sort_paired(
 
         // Fill a batch by reading both mates in lockstep (serial — sequential file I/O).
         while meta.len() < PAIR_BATCH {
-            let r1_rec = read_record(&mut *r1_reader)?;
-            let r2_rec = read_record(&mut *r2_reader)?;
+            let r1_rec = read_record(&mut *r1_reader, &mut layout1)?;
+            let r2_rec = read_record(&mut *r2_reader, &mut layout2)?;
             match (r1_rec, r2_rec) {
-                (Some(r1), Some(r2)) => {
+                (Some((r1, t1)), Some((r2, t2))) => {
+                    final_terminator_len = [t1, t2];
                     let pair_index = n_pairs;
                     n_pairs += 1;
 
@@ -958,7 +1079,7 @@ pub(crate) fn cluster_sort_paired(
         );
     }
 
-    Ok((checksum, n_pairs))
+    Ok((checksum, n_pairs, [final_terminator_len[0] as u8, final_terminator_len[1] as u8]))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -979,7 +1100,7 @@ mod tests {
         drop(f);
         let work = dir.path().join("work");
         let mut got: Vec<(Vec<u8>,Vec<u8>,Vec<u8>)> = Vec::new();
-        let (checksum, n) = cluster_sort_single(&fq, &work, |r| {
+        let (checksum, n, _term) = cluster_sort_single(&fq, &work, |r| {
             got.push((r.header.clone(), r.original_seq(), r.qual.clone())); Ok(())
         }).unwrap();
         assert_eq!(n, 6);
@@ -1003,7 +1124,7 @@ mod tests {
         let fq = dir.path().join("empty.fastq");
         std::fs::write(&fq, b"").unwrap();
         let mut count = 0u64;
-        let (_checksum, n) = cluster_sort_single(&fq, &dir.path().join("w"), |_r| { count += 1; Ok(()) }).unwrap();
+        let (_checksum, n, _term) = cluster_sort_single(&fq, &dir.path().join("w"), |_r| { count += 1; Ok(()) }).unwrap();
         assert_eq!(n, 0);
         assert_eq!(count, 0);
     }
@@ -1024,7 +1145,7 @@ mod tests {
         }
         drop(f1); drop(f2);
         let mut got: Vec<(Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>)> = Vec::new();
-        let (checksum, n) = cluster_sort_paired(&r1p, &r2p, &dir.path().join("w"), |r1, r2| {
+        let (checksum, n, _term) = cluster_sort_paired(&r1p, &r2p, &dir.path().join("w"), |r1, r2| {
             // record (R1.header, R1.original_seq, R2.header, R2.original_seq) — pairing must hold
             got.push((r1.header.clone(), r1.original_seq(), r2.header.clone(), r2.original_seq()));
             Ok(())

@@ -1,12 +1,20 @@
 [workspace]
-members = ["crates/qz-lib", "crates/qz-cli", "crates/qz-python", "crates/qz-bench", "crates/bz-lib", "crates/bz-cli", "crates/strobealign", "crates/numa-core"]
+members = ["crates/qz-lib", "crates/qz-cli", "crates/qz-python", "crates/qz-bench", "crates/bz-lib", "crates/bz-cli", "crates/strobealign", "crates/numa-core", "crates/roundtrip-oracle"]
+# `fuzz/` is a cargo-fuzz project and its own workspace root. Excluded explicitly so
+# `cargo build/clippy/test --workspace` cannot pick it up: `libfuzzer-sys` and the
+# sanitizer build flags must never reach qz-lib, bz-lib, qz-cli or bz-cli.
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
 version = "0.3.0"
 edition = "2024"
 authors = ["QZ Contributors"]
-license = "SEE LICENSE FILE"
+# SPDX identifier, so registries and license scanners can read it. LICENSE holds the
+# full, unmodified Apache 2.0 text. NOTE: the vendored C/C++ deps in third_party/
+# (libbsc, htscodecs) and crates/strobealign carry their OWN licenses, which this
+# field does not cover -- publishing needs a NOTICE file listing them.
+license = "Apache-2.0"
 
 # Clippy configuration. These lints are deliberately allowed: this is a
 # performance-focused compression codebase where index-based loops over parallel
@@ -17,6 +25,18 @@ license = "SEE LICENSE FILE"
 needless_range_loop = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
+
+# Vendored, compute-heavy dependencies that this repo never edits. Debug builds compile
+# them at opt-level 0, which is what made the reference-mode and NUMA round-trip tests the
+# slow tail of the suite (7 tests, 66-180 s each). Optimising them costs nothing in
+# iteration speed — they are recompiled only when the vendored source changes, which is
+# never — and the byte-identity and golden-fingerprint tests would catch any behaviour
+# change an optimiser introduced.
+[profile.dev.package.strobealign]
+opt-level = 3
+
+[profile.test.package.strobealign]
+opt-level = 3
 
 [profile.release]
 opt-level = 3
@@ -56,6 +76,9 @@ memmap2 = "0.9"
 qz-lib = { path = "crates/qz-lib" }
 bz-lib = { path = "crates/bz-lib" }
 numa-core = { path = "crates/numa-core" }
+# Test-only: the shared roundtrip oracle. `publish = false`, std-only, and a
+# `[dev-dependencies]` path dep of qz-lib and bz-lib and nothing else.
+roundtrip-oracle = { path = "crates/roundtrip-oracle" }
 noodles = { version = "0.104", features = ["bam", "sam", "bgzf"] }
 # Direct dep solely to enable the `libdeflate` feature on the shared noodles-bgzf
 # v0.45.0 instance (the umbrella crate exposes no passthrough). Cargo feature

@@ -44,6 +44,7 @@ enum RefJob {
         records: Vec<(FastqRecord, FastqRecord)>,
         placed: Vec<(super::Placed, super::Placed)>,
         qctx_block_size: usize,
+        layout: crate::io::TextLayout,
     },
 }
 
@@ -53,6 +54,11 @@ enum RefJob {
 pub(super) enum RefResult {
     Chunk { chunk_index: u32, ec: EncodedChunk },
     Globals { imap: IntervalMap },
+    /// Sent once per output after its reader hits EOF. Mirrors `WorkerMsg::Eof` in the
+    /// single/paired engine: the writer owns the footer and the decoded-size table, and
+    /// the terminator length is only knowable where the reader finished.
+    /// `mate` is 0-based (0 = R1 / single-end, 1 = R2).
+    Eof { mate: u8, final_terminator_len: u8, nl_len: u8 },
     Err(String),
 }
 
@@ -147,7 +153,7 @@ fn ref_fail_target(kind: &str) -> Option<u32> {
 /// The pool work fn: encode ONE chunk via the unchanged `encode_chunk` (with its
 /// `chunk_index`). Returns exactly one result. Globals are NOT a pool job.
 fn run_ref_job(job: RefJob) -> Result<Vec<RefResult>> {
-    let RefJob::Chunk { chunk_index, records, placed, qctx_block_size } = job;
+    let RefJob::Chunk { chunk_index, records, placed, qctx_block_size, layout } = job;
     // Debug-only failpoint: bail with a recognizable message on the target chunk so
     // the abort-contract test can assert the WORKER error is surfaced (and that the
     // call still returns + leaves no partial archive).
@@ -155,7 +161,7 @@ fn run_ref_job(job: RefJob) -> Result<Vec<RefResult>> {
     if ref_fail_target("worker") == Some(chunk_index) {
         bail!("injected worker failure at chunk {chunk_index}");
     }
-    let ec = encode_chunk(chunk_index, &records, &placed, qctx_block_size)?;
+    let ec = encode_chunk(chunk_index, &records, &placed, qctx_block_size, layout)?;
     Ok(vec![RefResult::Chunk { chunk_index, ec }])
 }
 
@@ -169,6 +175,7 @@ fn run_reference_producer(
     mapper: &Mapper,
     read_len: usize,
     qctx_block_size: usize,
+    layout: crate::io::TextLayout,
     prefix: Vec<(FastqRecord, FastqRecord)>,
     reader1: &mut crate::io::FastqReader<crate::io::fastq::FileReader>,
     reader2: &mut crate::io::FastqReader<crate::io::fastq::FileReader>,
@@ -225,7 +232,7 @@ fn run_reference_producer(
         tm.record(RefPhase::Cov, t);
         let t = tm.tick();
         job_tx
-            .send(RefJob::Chunk { chunk_index: *ci, records, placed, qctx_block_size })
+            .send(RefJob::Chunk { chunk_index: *ci, records, placed, qctx_block_size, layout })
             .map_err(|_| anyhow!("reference workers exited"))?;
         tm.record(RefPhase::Send, t);
         *ci += 1;
@@ -264,6 +271,14 @@ fn run_reference_producer(
     globals_tx
         .send(RefResult::Globals { imap })
         .map_err(|_| anyhow!("reference writer exited"))?;
+    // Each mate's own EOF fact. Both readers are borrowed, so they are still in hand
+    // here and have consumed their whole inputs.
+    let nl_len = layout.nl().len() as u8;
+    for (mate, r) in [(0u8, &*reader1), (1u8, &*reader2)] {
+        globals_tx
+            .send(RefResult::Eof { mate, final_terminator_len: r.final_terminator_len(), nl_len })
+            .map_err(|_| anyhow!("reference writer exited"))?;
+    }
     Ok(())
 }
 
@@ -292,12 +307,19 @@ pub(super) fn write_reference(
     let mut num_reads: u64 = 0;
     let mut num_chunks: u32 = 0;
     let mut imap: Option<IntervalMap> = None;
+    // Per-mate (0-based) `(final_terminator_len, nl_len)` from `RefResult::Eof`.
+    let mut eof_terminator: [Option<(u8, u8)>; 2] = [None, None];
     // Per-chunk [R1, R2] decoded output bytes, collected in chunk order as chunks flush
     // → one `ChunkDecodedSizes(n_mates=2)` global in the tail (for NUMA direct-write).
     let mut decoded_sizes: Vec<[u64; 2]> = Vec::new();
 
     for msg in res_rx {
         match msg {
+            RefResult::Eof { mate, final_terminator_len, nl_len } => {
+                if let Some(slot) = eof_terminator.get_mut(mate as usize) {
+                    *slot = Some((final_terminator_len, nl_len));
+                }
+            }
             // A worker error is AUTHORITATIVE: return it (the producer may
             // secondarily see "workers exited"; `w.and(prod)` discards that).
             RefResult::Err(e) => return Err(anyhow!(e)),
@@ -334,16 +356,59 @@ pub(super) fn write_reference(
     let refs = mapper.references();
     // Stream the 4 whole-archive globals block-by-block (PackedBacking → NBitmap →
     // IntervalMap → ReferenceMeta), NOT materialized.
+    // L4 measurement (observational, output bytes unchanged): this call runs in the
+    // writer tail AFTER the producer has finished, so it is single-threaded while every
+    // core is idle. Gated on the same QZ_REF_TIMING flag the producer uses; `then` means
+    // zero clock reads on the shipped path.
+    let t_globals = std::env::var_os("QZ_REF_TIMING")
+        .is_some()
+        .then(std::time::Instant::now);
     encode::stream_globals(&mut out, &imap, refs, &mut cur, &mut entries)?;
+    if let Some(t) = t_globals {
+        eprintln!(
+            "[QZ_REF_TIMING] write_reference: stream_globals={:.3}s",
+            t.elapsed().as_secs_f64()
+        );
+    }
 
     // One ChunkDecodedSizes(n_mates=2) global (row-major `[r1_c0, r2_c0, r1_c1, …]`) so
     // reference NUMA decode can direct-write into pre-sized R1/R2 outputs (mirrors the
     // single/paired encoder). The reference directory validator treats it as a
     // cross-cutting global (skipped, not a RefRole).
+    // The archive's final record emits a short terminator, so the table must say so:
+    // reference NUMA decode pre-sizes each region from it and demands an exact write.
+    // Each mate carries its own shortfall — R1 may end terminated while R2 does not.
+    if let Some(last) = decoded_sizes.last_mut() {
+        for mate in 0..n_mates as usize {
+            if let Some((final_len, nl_len)) = eof_terminator[mate] {
+                last[mate] = last[mate].saturating_sub(nl_len.saturating_sub(final_len) as u64);
+            }
+        }
+    }
     encode::emit_decoded_sizes_global(&mut out, n_mates, num_chunks, &decoded_sizes, &mut cur, &mut entries)?;
 
     // v5 directory footer + trailing 20-byte locator (seek-free).
+    // A single-output archive (type 4) writes the same value in both slots. A missing
+    // report is a producer bug, not a reason to guess: a guess writes a FALSE statement
+    // into the archive, which is the defect this field exists to fix.
+    let final_terminator_len: [u8; 2] = {
+        let m0 = eof_terminator[0].map(|(f, _)| f).ok_or_else(|| {
+            anyhow::anyhow!("reference producer did not report EOF terminator for mate 0")
+        })?;
+        let m1 = if n_mates >= 2 {
+            eof_terminator[1].map(|(f, _)| f).ok_or_else(|| {
+                anyhow::anyhow!("reference producer did not report EOF terminator for mate 1")
+            })?
+        } else {
+            m0
+        };
+        [m0, m1]
+    };
     let dir = ChunkDirectory {
+        final_terminator_len,
+        // Reference mode aligns reads and requires quality, so its input is never FASTA.
+        fasta_wrap_width: 0,
+        fasta_max_line: 0, // reference rejects --fasta
         num_reads,
         num_chunks,
         entries,
@@ -394,6 +459,10 @@ pub(crate) fn compress_reference_streaming(
     let mut out: Box<dyn Write + Send> = Box::new(std::io::BufWriter::new(file));
     // v5 front header (reference = archive_type 2). The codec/quality fields here are
     // metadata only — the directory's per-entry codec is authoritative.
+    // BOTH mates, not just input[0]: one flag covers the pair, so they must agree.
+    // Sniffing R1 alone stamped its ending onto R2 as well and decode fabricated the
+    // difference. Shared with plain paired so the rule cannot hold in one path only.
+    let layout = crate::io::peek_paired_text_layout(&a.input[0], &a.input[1], false)?;
     let header_size = crate::compression::write_v5_archive_header(
         &mut out,
         0, // encoding_type (Raw)
@@ -401,9 +470,11 @@ pub(crate) fn compress_reference_streaming(
         crate::cli::QualityCompressor::Bsc,
         crate::cli::HeaderCompressor::Columnar,
         false, // fasta
+        false, // reference rejects --fasta and --no-quality
         0,     // const_seq_len
         0,     // const_qual_len
         2,     // archive_type = reference
+        layout,
     )? as u64;
 
     // Worker count = reference's window (chunk-bound RAM): each chunk job is heavy
@@ -465,6 +536,7 @@ pub(crate) fn compress_reference_streaming(
             &mapper,
             read_len,
             qctx_block_size,
+            layout,
             prefix,
             &mut r1,
             &mut r2,

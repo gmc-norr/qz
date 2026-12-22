@@ -7,7 +7,7 @@
 //! rebuilds the same per-stream `StreamIndex` it would from a contiguous walk.
 //!
 //! The locator lives at the very end (`footer_len u64 | footer_crc32 u32 |
-//! magic "QZFOOTR1"`), so the encoder never seeks the output — it works to a
+//! magic "QZFOOTR4"`), so the encoder never seeks the output — it works to a
 //! pipe/stdout. Single-end, paired-end, and reference archives all use this
 //! container (`archive_type` in the front header distinguishes them: 0=single,
 //! 1=paired, 2=reference); none back-patch a footer offset, so all support
@@ -113,10 +113,80 @@ pub(crate) struct ChunkDirectory {
     pub num_reads: u64,
     pub num_chunks: u32,
     pub entries: Vec<ChunkDirEntry>,
+    /// Terminator bytes on each output's FINAL line, indexed by mate (0-based).
+    ///
+    /// Decode emits `&layout.nl()[..final_terminator_len[mate]]` after the archive's
+    /// last record instead of the full line ending, so a file that ended mid-line
+    /// comes back byte-identical. A single-output archive writes the same value in
+    /// both slots so no consumer can read an uninitialised one.
+    ///
+    /// PER-MATE because R1 and R2 are separate files and either may end unterminated;
+    /// a single value cannot describe that pair. Range 0..=2, enforced in `parse`.
+    ///
+    /// It lives HERE and not in the front header because the fact is only knowable at
+    /// EOF: the header is written before any record streams, there is no seek-back
+    /// patch step, and stdin inputs are not seekable.
+    pub final_terminator_len: [u8; 2],
+    /// FASTA sequence-line wrap width; 0 when the file is not wrapped.
+    ///
+    /// Decode re-emits each record's sequence in lines of this many bytes (the last line
+    /// of a record being whatever remains). Without it, decode wrote every sequence as ONE
+    /// line and a 62-byte wrapped FASTA came back as 59, with compress exiting 0.
+    ///
+    /// It lives HERE and not in the front header for the same reason the terminator does:
+    /// the header is written before any record is read, and `peek_text_layout` sees only
+    /// the FIRST record — whose sequence is routinely SHORTER than the wrap width, so it
+    /// looks unwrapped. Only a full pass knows.
+    ///
+    /// SINGLE, not per-mate like `final_terminator_len`. That is deliberate:
+    /// `final_terminator_len` is per-mate because R1 and R2 are separate files and either
+    /// may end unterminated, whereas FASTA is single-end only —
+    /// `reject_unsupported_common` (`compression::mod`) refuses `--fasta` in paired,
+    /// reference, and cluster modes. Three independent outside reviewers read this asymmetry as a
+    /// paired-FASTA data-loss bug; it is not one. The assumption is pinned by
+    /// `paired_fasta_is_refused_so_one_wrap_width_suffices` in `tests/integration_test.rs`,
+    /// which fails if paired FASTA is ever added — at which point both this field and
+    /// `fasta_max_line` must become per-mate.
+    pub fasta_wrap_width: u16,
+    /// The longest FASTA sequence LINE the input contained; 0 when there are none.
+    ///
+    /// For a wrapped file this EQUALS `fasta_wrap_width` (every full line is the width and
+    /// none exceeds it), which `parse` enforces. For a flat file it is the longest
+    /// single-line sequence.
+    ///
+    /// It exists for `qz merge`. A shard reporting width 0 means only "no record in THIS
+    /// piece wrapped" — which is what a piece of a uniformly wrapped file looks like when
+    /// every record in it is short. Merge may adopt another shard's width W only if this
+    /// shard's longest line is <= W; otherwise adopting W would re-wrap that record and
+    /// break byte-identity. Without this field merge could not tell the two cases apart
+    /// and refused both.
+    ///
+    /// `u32`, not `u16`: the 65535 ceiling in the reader applies only to WRAPPED lines. A
+    /// flat FASTA may hold a whole chromosome on one line, and truncating to `u16` is
+    /// actively unsafe — 65540 truncates to 4, so `4 <= 60` would pass and merge would
+    /// re-wrap that record into 1093 lines. `limits::FASTQ_RECORD_MAX_BYTES` caps a record
+    /// at 63 MiB, three orders of magnitude below `u32::MAX`, so `u32` always suffices.
+    ///
+    /// SINGLE, not per-mate like `final_terminator_len`: FASTA is single-end only —
+    /// `reject_unsupported_common` (`compression::mod`) refuses `--fasta` in paired,
+    /// reference, and cluster modes. Pinned by `hostile_paired_fasta_rejected`, by the
+    /// `fasta` row of `reference_rejected_options_matrix` /
+    /// `single_reference_rejected_options_matrix`, and by
+    /// `paired_fasta_is_refused_so_one_wrap_width_suffices` — that list covers the
+    /// paired and reference modes; no test in `tests/cluster_*.rs` exercises `--fasta`,
+    /// so the cluster refusal itself is untested even though `cluster/encode.rs` does
+    /// call `reject_unsupported_common`.
+    pub fasta_max_line: u32,
 }
 
 /// 8-byte trailing magic that ends every v5 archive.
-pub(crate) const FOOTER_MAGIC: [u8; 8] = *b"QZFOOTR1";
+///
+/// Bumped `QZFOOTR1` -> `QZFOOTR2` when the footer gained `final_terminator_len`,
+/// `QZFOOTR2` -> `QZFOOTR3` when it gained `fasta_wrap_width`, and `QZFOOTR3` ->
+/// `QZFOOTR4` when it gained `fasta_max_line`. Each widened the prefix, so an older
+/// archive must fail naming the version rather than as a confusing "trailing bytes"
+/// parse error.
+pub(crate) const FOOTER_MAGIC: [u8; 8] = *b"QZFOOTR4";
 /// Locator size: footer_len(8) + footer_crc32(4) + magic(8).
 pub(crate) const LOCATOR_LEN: usize = 20;
 /// Sentinel `chunk_index` marking a whole-archive (global) entry (reference mode).
@@ -125,8 +195,10 @@ pub(crate) const GLOBAL_SENTINEL: u32 = u32::MAX;
 /// chunk_index u32(4) + role u8(1) + mate u8(1) + codec u8(1) + offset u64(8)
 /// + length u64(8) + record_count u64(8) = 31 bytes.
 pub(crate) const ENTRY_BYTES: usize = 4 + 1 + 1 + 1 + 8 + 8 + 8;
-/// Footer body fixed prefix: num_reads u64(8) + num_chunks u32(4) + n_entries u32(4).
-const FOOTER_PREFIX: usize = 8 + 4 + 4;
+/// Footer body fixed prefix: num_reads u64(8) + num_chunks u32(4) + n_entries u32(4)
+/// + final_terminator_len [u8; 2] at offsets 16 and 17 + fasta_wrap_width u16 at 18..20
+/// + fasta_max_line u32 at 20..24.
+pub(crate) const FOOTER_PREFIX: usize = 8 + 4 + 4 + 2 + 2 + 4;
 
 /// Serialize a per-chunk decoded-size table into a `ChunkDecodedSizes` block payload.
 ///
@@ -182,6 +254,9 @@ impl ChunkDirectory {
         out.extend_from_slice(&self.num_reads.to_le_bytes());
         out.extend_from_slice(&self.num_chunks.to_le_bytes());
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.final_terminator_len);
+        out.extend_from_slice(&self.fasta_wrap_width.to_le_bytes());
+        out.extend_from_slice(&self.fasta_max_line.to_le_bytes());
         for e in &self.entries {
             out.extend_from_slice(&e.chunk_index.to_le_bytes());
             out.push(e.role as u8);
@@ -203,6 +278,25 @@ impl ChunkDirectory {
         let num_reads = u64::from_le_bytes(data[0..8].try_into().unwrap());
         let num_chunks = u32::from_le_bytes(data[8..12].try_into().unwrap());
         let n = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+        let final_terminator_len = [data[16], data[17]];
+        // No line ending is longer than 2 bytes, so a larger value is forgery or drift.
+        // It decides how many bytes decode emits, so refuse it here rather than let a
+        // formatter slice past `nl()` with it.
+        for (mate, &v) in final_terminator_len.iter().enumerate() {
+            if v > 2 {
+                bail!("v5 footer: mate {mate} final terminator length {v} exceeds 2");
+            }
+        }
+
+        let fasta_wrap_width = u16::from_le_bytes([data[18], data[19]]);
+        let fasta_max_line = u32::from_le_bytes(data[20..24].try_into().unwrap());
+        // A wrapped file's longest line IS its width. Anything else is forgery or encoder
+        // drift, and merge would make a wrong keep-or-refuse decision from it.
+        if fasta_wrap_width != 0 && fasta_max_line != u32::from(fasta_wrap_width) {
+            bail!(
+                "v5 footer: fasta_max_line {fasta_max_line} contradicts wrap width {fasta_wrap_width}"
+            );
+        }
 
         let remaining = data.len() - FOOTER_PREFIX;
         if (n as u64) > (remaining as u64) / (ENTRY_BYTES as u64) {
@@ -241,6 +335,9 @@ impl ChunkDirectory {
             num_reads,
             num_chunks,
             entries,
+            final_terminator_len,
+            fasta_wrap_width,
+            fasta_max_line,
         })
     }
 }
@@ -403,10 +500,41 @@ pub(crate) fn write_footer_and_locator(
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_footer_round_trips_per_mate_terminator_lengths() {
+        // Every combination must survive, including the asymmetric ones: R1 and R2 are
+        // separate files and either may end unterminated, which is why this is a pair
+        // and not one value.
+        for lens in [[1u8, 1u8], [0, 1], [1, 0], [2, 2], [0, 0], [1, 2]] {
+            let mut d = sample();
+            d.final_terminator_len = lens;
+            let parsed = ChunkDirectory::parse(&d.write()).unwrap();
+            assert_eq!(parsed.final_terminator_len, lens, "lengths must survive");
+            assert_eq!(parsed, d, "nothing else may shift when the prefix widens");
+        }
+    }
+
+    #[test]
+    fn a_footer_terminator_length_above_two_is_rejected() {
+        // This value decides how many bytes decode emits after the last record. An
+        // unchecked one would slice past `nl()`, so refuse it at the parse boundary.
+        for bad_offset in [16usize, 17] {
+            let mut bytes = sample().write();
+            bytes[bad_offset] = 3;
+            let err = ChunkDirectory::parse(&bytes)
+                .expect_err("a terminator length above 2 must be refused");
+            let msg = err.to_string();
+            assert!(msg.contains("terminator"), "byte {bad_offset}: got: {msg}");
+        }
+    }
+
     fn sample() -> ChunkDirectory {
         ChunkDirectory {
+            fasta_wrap_width: 0,
+            fasta_max_line: 0,
             num_reads: 7,
             num_chunks: 2,
+            final_terminator_len: [1, 1],
             entries: vec![
                 ChunkDirEntry {
                     chunk_index: 0,
@@ -446,7 +574,7 @@ mod tests {
 
     #[test]
     fn reference_roles_and_global_sentinel_roundtrip() {
-        let d = ChunkDirectory {
+        let d = ChunkDirectory { fasta_wrap_width: 0, fasta_max_line: 0, final_terminator_len: [1, 1],
             num_reads: 9,
             num_chunks: 1,
             entries: vec![
@@ -482,6 +610,39 @@ mod tests {
         assert_eq!(parsed, d);
     }
 
+    /// `fasta_max_line` survives a footer round-trip, and a value that contradicts the wrap
+    /// width is refused. When a file is wrapped at W, every full line is W and no line
+    /// exceeds it, so the maximum IS W — any other value is forgery or encoder drift, and it
+    /// decides how decode re-wraps.
+    #[test]
+    fn footer_round_trips_fasta_max_line_and_refuses_a_contradictory_one() {
+        let mut d = sample();
+        d.fasta_wrap_width = 60;
+        d.fasta_max_line = 60;
+        let parsed = ChunkDirectory::parse(&d.write()).expect("a consistent pair must parse");
+        assert_eq!(parsed.fasta_max_line, 60);
+        assert_eq!(parsed.fasta_wrap_width, 60);
+
+        // Flat file: width 0, and the maximum may be anything.
+        let mut flat = sample();
+        flat.fasta_wrap_width = 0;
+        flat.fasta_max_line = 3_000_000;
+        let parsed = ChunkDirectory::parse(&flat.write()).expect("width 0 constrains nothing");
+        assert_eq!(parsed.fasta_max_line, 3_000_000);
+
+        // Wrapped, but the maximum disagrees with the width.
+        let mut bad = sample();
+        bad.fasta_wrap_width = 60;
+        bad.fasta_max_line = 61;
+        let err = ChunkDirectory::parse(&bad.write())
+            .expect_err("a max line that contradicts the wrap width must be refused")
+            .to_string();
+        assert!(
+            err.contains("fasta_max_line 61") && err.contains("wrap width 60"),
+            "the error must name both values, got: {err}"
+        );
+    }
+
     #[test]
     fn rejects_trailing_bytes() {
         let mut bytes = sample().write();
@@ -493,7 +654,7 @@ mod tests {
     fn footer_slice_core_roundtrips() {
         // Build a fake archive: [header_end bytes][...payload...][footer][locator].
         let header_end = 8u64;
-        let dir = ChunkDirectory {
+        let dir = ChunkDirectory { fasta_wrap_width: 0, fasta_max_line: 0, final_terminator_len: [1, 1],
             num_reads: 0,
             num_chunks: 0,
             entries: vec![],
@@ -551,7 +712,19 @@ mod tests {
         bytes.extend_from_slice(&0u64.to_le_bytes()); // num_reads
         bytes.extend_from_slice(&1u32.to_le_bytes()); // num_chunks
         bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // n_entries
-        assert!(ChunkDirectory::parse(&bytes).is_err());
+        bytes.extend_from_slice(&[1, 1]); // final_terminator_len
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // fasta_wrap_width
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // fasta_max_line
+        // A COMPLETE prefix, so the refusal has to come from the entry count. Asserting
+        // `is_err()` alone would also pass on a footer that is merely too short, which
+        // is what this test silently became when the prefix widened from 16 to 18 — and
+        // the `assert_eq!` below is what caught the 18 -> 20 widening too.
+        assert_eq!(bytes.len(), FOOTER_PREFIX);
+        let err = ChunkDirectory::parse(&bytes).expect_err("an absurd entry count must be refused");
+        assert!(
+            err.to_string().contains("entry_count"),
+            "must be refused for the entry count, got: {err}"
+        );
     }
 
     #[test]

@@ -60,14 +60,15 @@ pub fn resolve_plan_override(args: &CompressConfig) -> Result<PlanOverride> {
     // record materialization) → byte-identical plan, ~9× faster. FASTA records are
     // multiline, so keep the full reader there (defensive — the NUMA precheck already
     // excludes FASTA, so this branch is unreachable from the sharded path).
-    let (count, const_seq_len, q) = if args.fasta {
+    let (count, const_seq_len, q, has_empty_quality) = if args.fasta {
         let mut reader = crate::io::FastqReader::from_path_or_stdin(&args.input[0], args.fasta)?;
         let (first_chunk, _b, _o) = super::read_chunk_records(&mut reader, args.advanced.chunk_records)?;
         let (s, q) = super::detect_const_lengths(&first_chunk, args.no_quality);
-        (first_chunk.len(), s, q)
+        let empty = super::chunk_has_empty_quality(&first_chunk);
+        (first_chunk.len(), s, q, empty)
     } else {
         let st = scan_plan_stats(&args.input[0], args.advanced.chunk_records, args.no_quality)?;
-        (st.count, st.const_seq_len, st.const_qual_len)
+        (st.count, st.const_seq_len, st.const_qual_len, st.has_empty_quality)
     };
     if count == 0 {
         bail!("Empty input file");
@@ -78,6 +79,7 @@ pub fn resolve_plan_override(args: &CompressConfig) -> Result<PlanOverride> {
         args.quality_mode,
         args.no_quality,
         false,
+        has_empty_quality,
     );
     let use_fqzcomp = resolved == QualityCompressor::Fqzcomp;
     let const_qual_len = if use_fqzcomp { 0 } else { q };
@@ -95,6 +97,9 @@ struct PlanStats {
     count: usize,
     const_seq_len: usize,
     const_qual_len: usize,
+    /// Any zero-length quality line in the scanned head. fqzcomp cannot encode one,
+    /// so `Auto` must not resolve to it (see `resolve_quality_compressor`).
+    has_empty_quality: bool,
 }
 
 /// Stripped (CR/LF-trimmed) length of a raw line, matching `FastqRecord` field lengths.
@@ -122,6 +127,7 @@ fn scan_plan_stats(path: &std::path::Path, max_records: usize, no_quality: bool)
     let mut seq_const = true;
     let mut qual_len0: Option<usize> = None;
     let mut qual_const = true;
+    let mut has_empty_quality = false;
     while count < max_records {
         // Line 0: header. EOF here = clean record boundary.
         buf.clear();
@@ -153,6 +159,9 @@ fn scan_plan_stats(path: &std::path::Path, max_records: usize, no_quality: bool)
             _ => {}
         }
         if !no_quality {
+            if ql == 0 {
+                has_empty_quality = true;
+            }
             match qual_len0 {
                 None => qual_len0 = Some(ql),
                 Some(x) if x != ql => qual_const = false,
@@ -170,6 +179,7 @@ fn scan_plan_stats(path: &std::path::Path, max_records: usize, no_quality: bool)
         count,
         const_seq_len,
         const_qual_len,
+        has_empty_quality,
     })
 }
 
@@ -180,23 +190,24 @@ fn scan_plan_stats(path: &std::path::Path, max_records: usize, no_quality: bool)
 /// in-process). FASTA is excluded upstream by the NUMA precheck.
 fn resolve_plan_override_paired(args: &CompressConfig) -> Result<PlanOverride> {
     const PAIRED_PLAN_SAMPLE: usize = 200_000; // 2× the 100K fqzcomp threshold — decision-exact
-    let count1 = scan_plan_stats(&args.input[0], PAIRED_PLAN_SAMPLE, args.no_quality)?.count;
-    let count2 = scan_plan_stats(&args.input[1], PAIRED_PLAN_SAMPLE, args.no_quality)?.count;
-    if count1 == 0 || count2 == 0 {
+    let st1 = scan_plan_stats(&args.input[0], PAIRED_PLAN_SAMPLE, args.no_quality)?;
+    let st2 = scan_plan_stats(&args.input[1], PAIRED_PLAN_SAMPLE, args.no_quality)?;
+    if st1.count == 0 || st2.count == 0 {
         bail!("Empty paired input");
     }
-    let resolve = |count: usize| {
+    let resolve = |st: &PlanStats| {
         super::resolve_quality_compressor(
             args.advanced.quality_compressor,
-            count,
+            st.count,
             args.quality_mode,
             args.no_quality,
             false, // paired does not support quality modeling/delta
+            st.has_empty_quality,
         )
     };
     Ok(PlanOverride {
-        quality_mate1: resolve(count1),
-        quality_mate2: resolve(count2),
+        quality_mate1: resolve(&st1),
+        quality_mate2: resolve(&st2),
         const_seq_len: 0,
         const_qual_len: 0,
     })
